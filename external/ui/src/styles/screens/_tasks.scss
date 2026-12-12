@@ -587,3 +587,372 @@
     max-height: 46vh;
   }
 }
+
+/* ── Activity replay hive ──────────────────────────────────────────────────
+   The session's subagent runs replayed as a hive inside the tasks panel:
+   the coordinator in the middle, one hexagon per subagent definition, a bee
+   per run, a dot flying the arc for every message the child exchanged, and
+   a scrubber over the same event list. Colours come from the theme tokens
+   (the syntax palette carries the per-group bee colours) so the hive reads
+   in every theme; nothing moves under reduced motion. */
+
+.bgtasks-panel-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.hive-toggle {
+  width: 34px;
+  height: 30px;
+  border-radius: 12px;
+  border: 1px solid mix-text(10%);
+  background: rgba(20, 20, 22, 0.35);
+  color: mix-text(85%);
+  cursor: pointer;
+  font-size: 15px;
+  line-height: 1;
+  transition:
+    background 0.15s,
+    border-color 0.15s,
+    color 0.15s;
+}
+
+.hive-toggle:hover,
+.hive-toggle:focus-visible {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+.hive-toggle[aria-pressed="true"] {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, var(--coddy-blend-base));
+}
+
+.hive {
+  margin: 10px 0 4px;
+  padding: 10px 12px;
+  border: 0.5px solid var(--coddy-glass-panel-border);
+  border-radius: 12px;
+  background: var(--coddy-surface-raised);
+}
+
+.hive-note {
+  margin: 0;
+  font-size: 12px;
+  color: mix-text(58%);
+}
+
+.hive-controls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.hive-control {
+  width: 28px;
+  height: 28px;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: mix-text(78%);
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.hive-control:hover:not(:disabled),
+.hive-control:focus-visible {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, var(--coddy-blend-base));
+}
+
+.hive-control:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.hive-scrubber {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 28px;
+  accent-color: var(--accent);
+}
+
+.hive-speed {
+  flex: none;
+  height: 28px;
+  padding: 0 4px;
+  border-radius: 7px;
+  border: 1px solid mix-text(12%);
+  background: transparent;
+  color: mix-text(78%);
+  font: inherit;
+  font-size: 12px;
+}
+
+.hive-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 2px 0 0;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: mix-text(58%);
+}
+
+.hive-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.hive-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: bgtask-pulse 1.8s ease-in-out infinite;
+}
+
+.hive-canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  margin-top: 4px;
+}
+
+.hive-hex {
+  fill: color-mix(in srgb, var(--text) 3%, transparent);
+  stroke: mix-text(16%);
+  stroke-width: 0.5;
+  stroke-dasharray: 1.6 1.2;
+  transition:
+    fill 0.3s ease,
+    stroke 0.3s ease;
+}
+
+.hive-hex.is-started {
+  stroke: mix-text(30%);
+}
+
+.hive-hex.is-done {
+  fill: color-mix(in srgb, var(--coddy-todo-completed) 13%, transparent);
+  stroke: var(--coddy-todo-completed);
+  stroke-dasharray: none;
+}
+
+.hive-hex-root {
+  fill: color-mix(in srgb, var(--accent) 14%, var(--coddy-blend-base));
+  stroke: var(--accent);
+  stroke-dasharray: none;
+}
+
+.hive-group-name {
+  fill: var(--text);
+  font-size: 3.4px;
+  font-weight: 600;
+}
+
+.hive-group-count {
+  fill: mix-text(55%);
+  font-size: 2.6px;
+}
+
+.hive-root-name {
+  fill: var(--text);
+  font-size: 3.2px;
+  font-weight: 600;
+}
+
+.hive-root-count {
+  fill: mix-text(60%);
+  font-size: 2.4px;
+}
+
+.hive-flight-arc {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 0.55;
+  stroke-linecap: round;
+  opacity: 0.55;
+}
+
+.hive-flight-dot {
+  fill: var(--accent);
+}
+
+.hive-bee {
+  transition: opacity 0.3s ease;
+}
+
+.hive-bee.is-openable {
+  cursor: pointer;
+}
+
+.hive-bee.is-openable:hover .hive-bee-body {
+  stroke: var(--accent);
+}
+
+.hive-bee-wing {
+  fill: color-mix(in srgb, var(--text) 35%, transparent);
+  stroke: none;
+}
+
+.hive-bee-body {
+  fill: var(--syntax-title);
+  stroke: color-mix(in srgb, var(--text) 25%, transparent);
+  stroke-width: 0.35;
+}
+
+.hive-bee-c1 .hive-bee-body {
+  fill: var(--syntax-string);
+}
+
+.hive-bee-c2 .hive-bee-body {
+  fill: var(--syntax-attribute);
+}
+
+.hive-bee-c3 .hive-bee-body {
+  fill: var(--syntax-keyword);
+}
+
+.hive-bee-c4 .hive-bee-body {
+  fill: var(--syntax-number);
+}
+
+.hive-bee-c5 .hive-bee-body {
+  fill: var(--syntax-type);
+}
+
+.hive-bee-c6 .hive-bee-body {
+  fill: var(--syntax-meta);
+}
+
+.hive-bee-c7 .hive-bee-body {
+  fill: var(--accent);
+}
+
+.hive-bee-stripe {
+  fill: none;
+  stroke: color-mix(in srgb, var(--bg) 75%, var(--text));
+  stroke-width: 0.8;
+  stroke-linecap: round;
+}
+
+.hive-bee-head {
+  fill: var(--text);
+}
+
+.hive-bee.is-done {
+  opacity: 0.45;
+  filter: grayscale(0.6);
+}
+
+.hive-bee-wait {
+  fill: #ff9f0a;
+  stroke: var(--bg);
+  stroke-width: 0.4;
+}
+
+.hive-bee-label {
+  fill: mix-text(65%);
+  font-size: 2.2px;
+}
+
+.hive-event {
+  min-height: 34px;
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: mix-text(4%);
+}
+
+.hive-event.is-empty {
+  min-height: 0;
+  padding: 0;
+  margin-top: 0;
+  background: transparent;
+}
+
+.hive-event-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hive-event-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: mix-text(95%);
+}
+
+.hive-event-text {
+  margin: 3px 0 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: mix-text(75%);
+  overflow-wrap: anywhere;
+}
+
+.hive-event-open {
+  flex: none;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid mix-text(12%);
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.hive-legend {
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin: 8px 0 0;
+  padding: 0;
+  font-size: 11px;
+  color: mix-text(62%);
+}
+
+.hive-legend li {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.hive-legend-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--syntax-title);
+}
+
+.hive-legend-dot.is-done {
+  background: var(--coddy-todo-completed);
+  opacity: 0.55;
+}
+
+.hive-legend-dot.is-waiting {
+  background: #ff9f0a;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hive-live-dot {
+    animation: none;
+  }
+
+  .hive-hex,
+  .hive-bee {
+    transition: none;
+  }
+}

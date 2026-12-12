@@ -24,6 +24,7 @@ import {
   taskTitle,
   taskTone,
 } from "./taskStatus";
+import { HiveReplayView, type HiveChildData } from "./HiveReplayView";
 
 /** How many finished cards render before the rest stay behind the scroll. */
 const FINISHED_RENDER_CAP = 40;
@@ -452,11 +453,25 @@ export function BackgroundTasksPanel(props: {
   onClearFinished: () => void;
   /** Routes to another session: the child transcript behind an agent task. */
   onOpenSession: (sessionId: string) => void;
+  /**
+   * The coordinator's name for the activity replay hive: the session title
+   * the shell knows. Absent (the scheduler's runs panel) hides the toggle.
+   */
+  hiveRootName?: string | undefined;
+  /**
+   * Reads one agent run's child transcript for the replay. Absent hides the
+   * toggle, as it does on the scheduler's runs panel, which has no chat of
+   * its own to replay from.
+   */
+  loadHive?:
+    | ((task: BackgroundTask) => Promise<HiveChildData | null>)
+    | undefined;
 }) {
   const { t } = useT();
   const [finishedOpen, setFinishedOpen] = useState(false);
   const [openIds, setOpenIds] = useState<readonly string[]>([]);
   const [outputs, setOutputs] = useState<Record<string, string>>({});
+  const [hiveOpen, setHiveOpen] = useState(false);
   const loadOutputRef = useRef(props.loadOutput);
   loadOutputRef.current = props.loadOutput;
   const mountedRef = useRef(true);
@@ -655,18 +670,41 @@ export function BackgroundTasksPanel(props: {
     >
       <div className="sessions-head bgtasks-panel-head">
         <span>{props.title || t("tasks.panelTitle")}</span>
-        <button
-          type="button"
-          className="sessions-close"
-          aria-label={t("tasks.closePanel")}
-          data-testid="bgtasks-panel-close"
-          onClick={props.onClose}
-        >
-          ×
-        </button>
+        <span className="bgtasks-panel-head-actions">
+          {props.loadHive ? (
+            <button
+              type="button"
+              className="hive-toggle"
+              data-testid="bgtask-hive-toggle"
+              aria-label={t("tasks.hive.toggle")}
+              title={t("tasks.hive.toggle")}
+              aria-pressed={hiveOpen}
+              onClick={() => setHiveOpen((v) => !v)}
+            >
+              🐝
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="sessions-close"
+            aria-label={t("tasks.closePanel")}
+            data-testid="bgtasks-panel-close"
+            onClick={props.onClose}
+          >
+            ×
+          </button>
+        </span>
       </div>
 
       <div className="bgtask-list">
+        {hiveOpen && props.loadHive ? (
+          <HiveReplayView
+            tasks={props.tasks}
+            rootName={props.hiveRootName}
+            loadHive={props.loadHive}
+            onOpenSession={props.onOpenSession}
+          />
+        ) : null}
         {props.listError ? (
           <div className="sessions-empty" data-testid="bgtasks-list-error">
             {props.listError}

@@ -360,13 +360,17 @@ import {
   listBackgroundTasks,
   stopBackgroundTask,
 } from "./tasks/api";
-import { tasksPollIntervalMs } from "./tasks/taskStatus";
+import {
+  agentTranscriptSessionId,
+  tasksPollIntervalMs,
+} from "./tasks/taskStatus";
 import {
   parseSubagentTranscriptMeta,
   type SubagentTranscriptMeta,
 } from "./chat/subagentTranscript";
 import { postSubagentMessage } from "./chat/subagentMessage";
 import type { BackgroundTask } from "./tasks/types";
+import type { HiveChildData } from "./tasks/HiveReplayView";
 import type { SchedulerInfo, SchedulerJob } from "./scheduler/types";
 import { parseSchedulerJobRef, schedulerJobRef } from "./scheduler/types";
 import { Settings } from "./settings/Settings";
@@ -2929,6 +2933,34 @@ export function App() {
       return res.ok ? res.data.output || "" : null;
     },
     [sessionId],
+  );
+
+  // The activity replay reads a run's child transcript the way a chat of its
+  // own would: the messages route under the child's own session header. A
+  // title rides along so a bee is named by its work, not by a raw id.
+  const loadHiveChild = useCallback(
+    async (task: BackgroundTask): Promise<HiveChildData | null> => {
+      const childId = agentTranscriptSessionId(task);
+      if (!childId) {
+        return null;
+      }
+      const res = await fetchJSON<{
+        messages?: Array<Record<string, unknown>>;
+        title?: unknown;
+      }>(`/coddy/sessions/${encodeURIComponent(childId)}/messages?limit=1000`, {
+        headers: { [HDR]: childId },
+      });
+      if (!res.ok || !res.data?.messages) {
+        return null;
+      }
+      const title =
+        typeof res.data.title === "string" ? res.data.title : undefined;
+      return {
+        messages: res.data.messages,
+        ...(title ? { title } : {}),
+      };
+    },
+    [],
   );
 
   const stopBackgroundTaskById = useCallback(
@@ -9090,6 +9122,8 @@ export function App() {
               void clearFinishedTasks();
             }}
             onOpenSession={openSessionInPlace}
+            hiveRootName={currentTitle}
+            loadHive={loadHiveChild}
           />
         ) : null}
 
