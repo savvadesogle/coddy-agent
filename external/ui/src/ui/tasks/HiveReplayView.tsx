@@ -285,7 +285,7 @@ function HiveStage(props: {
 
       <svg
         className="hive-canvas"
-        viewBox="0 0 100 100"
+        viewBox={`0 0 ${Math.round(layout.width)} ${Math.round(layout.height)}`}
         role="img"
         aria-label={t("tasks.hive.aria")}
         data-testid="hive-canvas"
@@ -310,18 +310,26 @@ function HiveStage(props: {
                   .join(" ")}
                 points={hexPoints(centre.x, centre.y, layout.hexRadius)}
               />
+              {done > 0 && size > 0 ? (
+                <polygon
+                  className="hive-hex-progress"
+                  points={hexPoints(centre.x, centre.y, layout.hexRadius)}
+                  strokeDasharray={`${(done / size) * layout.hexPerimeter} ${layout.hexPerimeter}`}
+                  transform={`rotate(-90 ${centre.x} ${centre.y})`}
+                />
+              ) : null}
               <text
                 className="hive-group-name"
                 x={centre.x}
-                y={centre.y - layout.hexRadius + 4.6}
+                y={centre.y - layout.hexRadius * 0.52}
                 textAnchor="middle"
               >
-                {clip(group, 16)}
+                {clip(group, 10)}
               </text>
               <text
                 className="hive-group-count"
                 x={centre.x}
-                y={centre.y - layout.hexRadius + 7.6}
+                y={centre.y - layout.hexRadius * 0.3}
                 textAnchor="middle"
               >
                 {done}/{size}
@@ -330,7 +338,12 @@ function HiveStage(props: {
           );
         })}
 
-        <Flight event={current} rootPos={layout.root} beePos={layout.beePos} />
+        <Flight
+          event={current}
+          rootPos={layout.root}
+          beePos={layout.beePos}
+          centre={layout.center}
+        />
 
         <g
           className="hive-root"
@@ -338,15 +351,15 @@ function HiveStage(props: {
         >
           <polygon
             className="hive-hex hive-hex-root"
-            points={hexPoints(0, 0, layout.hexRadius + 1.5)}
+            points={hexPoints(0, 0, layout.hexRadius)}
           />
-          <g transform="translate(0,-2.4) scale(2.1)">
+          <g transform="translate(0,-12) scale(5.2)">
             <BeeGlyph />
           </g>
-          <text className="hive-root-name" y={7.4} textAnchor="middle">
-            {clip(props.rootName, 18)}
+          <text className="hive-root-name" y={24} textAnchor="middle">
+            {clip(props.rootName, 12)}
           </text>
-          <text className="hive-root-count" y={10.6} textAnchor="middle">
+          <text className="hive-root-count" y={36} textAnchor="middle">
             {t("tasks.hive.doneOf", {
               done: snapshot.doneIds.size,
               total: model.agents.length,
@@ -403,6 +416,7 @@ function Flight(props: {
   event: HiveEvent | undefined;
   rootPos: HivePoint;
   beePos: ReadonlyMap<string, HivePoint>;
+  centre: HivePoint;
 }) {
   const event = props.event;
   const [progress, setProgress] = useState(1);
@@ -438,17 +452,17 @@ function Flight(props: {
   if (!from || !to) {
     return null;
   }
-  const path = flightPath(from, to);
+  const path = flightPath(from, to, props.centre);
   const point = quadraticPoint(
     from,
-    controlPoint(from, to),
+    controlPoint(from, to, props.centre),
     to,
     ease(progress),
   );
   return (
     <g className="hive-flight" aria-hidden="true">
       <path className="hive-flight-arc" d={path} />
-      <circle className="hive-flight-dot" cx={point.x} cy={point.y} r={1.15} />
+      <circle className="hive-flight-dot" cx={point.x} cy={point.y} r={3.4} />
     </g>
   );
 }
@@ -495,8 +509,8 @@ function Bee(props: {
       {agent.waiting && !props.done ? (
         <circle className="hive-bee-wait" cx={3.4} cy={-2.6} r={1} />
       ) : null}
-      <text className="hive-bee-label" y={5.4} textAnchor="middle">
-        {clip(agent.label, 14)}
+      <text className="hive-bee-label" y={4.2} textAnchor="middle">
+        {clip(agent.label, 8)}
       </text>
     </g>
   );
@@ -607,18 +621,22 @@ function ease(value: number): number {
 }
 
 /** The control point flightPath bows the arc through, recomputed to travel it. */
-function controlPoint(from: HivePoint, to: HivePoint): HivePoint {
+function controlPoint(
+  from: HivePoint,
+  to: HivePoint,
+  centre: HivePoint,
+): HivePoint {
   const mid = { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 };
   const dx = to.x - from.x;
   const dy = to.y - from.y;
   const dist = Math.hypot(dx, dy) || 1;
   let nx = -(dy / dist);
   let ny = dx / dist;
-  if (nx * (mid.x - 50) + ny * (mid.y - 48) < 0) {
+  if (nx * (mid.x - centre.x) + ny * (mid.y - centre.y) < 0) {
     nx = -nx;
     ny = -ny;
   }
-  const bow = dist * 0.16;
+  const bow = dist * 0.18;
   return { x: mid.x + nx * bow, y: mid.y + ny * bow };
 }
 

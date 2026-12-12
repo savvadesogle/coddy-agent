@@ -114,6 +114,21 @@ function messageText(content: unknown): string {
   return "";
 }
 
+/**
+ * A child session's title starts with its role (`agent general: Fix the
+ * header`). The bee's label is the work after that prefix, so the bee reads
+ * by what it is doing rather than by the definition it already names above.
+ */
+function stripAgentPrefix(title: string, name: string): string {
+  const raw = (title || "").trim();
+  const prefix = `agent ${name}:`;
+  if (raw.toLowerCase().startsWith(prefix.toLowerCase())) {
+    return raw.slice(prefix.length).trim();
+  }
+  const generic = /^agent\s+[^:\s][^:]*:\s*/i.exec(raw);
+  return generic ? raw.slice(generic[0].length).trim() : raw;
+}
+
 const KIND_RANK: Record<HiveEvent["kind"], number> = {
   spawn: 0,
   message: 1,
@@ -163,7 +178,7 @@ export function buildHiveModel(
       taskId: task.id,
       sessionId: agentTranscriptSessionId(task),
       name,
-      label: childTitle || taskTitle(task) || name,
+      label: stripAgentPrefix(childTitle, name) || taskTitle(task) || name,
       title: taskTitle(task),
       group: name,
       colorIndex,
@@ -288,109 +303,183 @@ export function hiveStepMs(totalEvents: number, speed: number): number {
 export type HivePoint = { x: number; y: number };
 
 export type HiveLayout = {
-  /** The canvas the layout is drawn in. */
+  /** The canvas the layout is drawn in: the viewBox the cells were fitted to. */
   width: number;
   height: number;
   root: HivePoint;
+  /** Centre of the whole arrangement; flights bow away from it. */
+  center: HivePoint;
   /** Centre of a group's hexagon. */
   groupPos: ReadonlyMap<string, HivePoint>;
   /** Centre of each bee. */
   beePos: ReadonlyMap<string, HivePoint>;
   /** Scale of a bee glyph, shrunk when its hexagon holds several rows. */
   beeScale: ReadonlyMap<string, number>;
+  /** Circumradius of one cell: the hexagons are `2 * hexRadius` wide. */
   hexRadius: number;
+  /** Perimeter of one cell, for the progress stroke around it. */
+  hexPerimeter: number;
 };
 
-const ROOT_POS: HivePoint = { x: 50, y: 48 };
+/**
+ * One cell of the comb, in layout units. Flat top and bottom edges with the
+ * points left and right, exactly as the video draws them, so neighbouring
+ * centres sit `sqrt(3) * size` apart and adjacent hexagons share an edge
+ * (with a hair of breathing room, the way the source draws its cells).
+ */
+const HEX_SIZE = 48;
+const HEX_GAP_SCALE = 1.035;
+const HEX_HALF_HEIGHT = (Math.sqrt(3) / 2) * HEX_SIZE;
+const LAYOUT_MARGIN = 14;
 
-/** Where the groups sit around the coordinator, in first-appearance order. */
-const GROUP_SLOTS: HivePoint[] = [
-  { x: 50, y: 17 },
-  { x: 19, y: 69 },
-  { x: 81, y: 69 },
-  { x: 19, y: 17 },
-  { x: 81, y: 17 },
-  { x: 50, y: 74 },
+/** Axial neighbours of the coordinator, in the order the video fills them. */
+const RING_SLOTS: { q: number; r: number }[] = [
+  { q: 0, r: -1 },
+  { q: 1, r: 0 },
+  { q: -1, r: 1 },
+  { q: 1, r: -1 },
+  { q: 0, r: 1 },
+  { q: -1, r: 0 },
 ];
 
-function groupSlot(index: number): HivePoint {
-  const slot = GROUP_SLOTS[index];
-  if (slot) {
-    return slot;
+/** Axial cell centres out to the ring the requested count needs. */
+function axialCells(count: number): { q: number; r: number }[] {
+  const cells: { q: number; r: number }[] = [{ q: 0, r: 0 }];
+  for (let ring = 1; cells.length < count; ring++) {
+    if (ring === 1) {
+      cells.push(...RING_SLOTS);
+      continue;
+    }
+    const ringCells: { q: number; r: number; angle: number }[] = [];
+    for (let q = -ring; q <= ring; q++) {
+      for (let r = -ring; r <= ring; r++) {
+        if (Math.max(Math.abs(q), Math.abs(r), Math.abs(q + r)) === ring) {
+          const x = 1.5 * q;
+          const y = Math.sqrt(3) * (r + q / 2);
+          ringCells.push({ q, r, angle: Math.atan2(y, x) });
+        }
+      }
+    }
+    // Start at the top and walk clockwise, like the first ring.
+    ringCells.sort((a, b) => {
+      const start = -Math.PI / 2;
+      const da = (a.angle - start + Math.PI * 3) % (Math.PI * 2);
+      const db = (b.angle - start + Math.PI * 3) % (Math.PI * 2);
+      return da - db;
+    });
+    for (const cell of ringCells) {
+      if (cells.length >= count) {
+        break;
+      }
+      cells.push(cell);
+    }
   }
-  // Past the named slots the hexagons fall into a loose grid rather than
-  // piling on one point.
-  const row = Math.floor((index - GROUP_SLOTS.length) / 3);
-  const col = (index - GROUP_SLOTS.length) % 3;
-  return { x: 19 + col * 31, y: 17 + row * 26 };
+  return cells.slice(0, count);
+}
+
+function axialToPixel(q: number, r: number): HivePoint {
+  return {
+    x: HEX_SIZE * 1.5 * q * HEX_GAP_SCALE,
+    y: HEX_SIZE * Math.sqrt(3) * (r + q / 2) * HEX_GAP_SCALE,
+  };
 }
 
 /**
- * Places the coordinator in the middle and one hexagon per group around it,
- * bees in rows inside their hexagon. A pure function of the model, so the
- * picture a scrubber lands on never depends on when a transcript arrived:
- * bees that have not spawned yet are already placed, just not drawn.
+ * Places the coordinator in the middle cell of the comb and one hexagon per
+ * group on the axial ring around it, bees in rows inside their hexagon. A
+ * pure function of the model, so the picture a scrubber lands on never
+ * depends on when a transcript arrived: bees that have not spawned yet are
+ * already placed, just not drawn. The whole comb is fitted into a viewBox,
+ * so a single group fills the panel instead of huddling in a corner.
  */
 export function layoutHive(model: HiveModel): HiveLayout {
+  const cells = axialCells(model.groups.length + 1);
+  const rawRoot = axialToPixel(cells[0]?.q ?? 0, cells[0]?.r ?? 0);
+  const rawGroups = cells.slice(1).map((cell) => axialToPixel(cell.q, cell.r));
+
+  const points = [rawRoot, ...rawGroups];
+  const minX = Math.min(...points.map((p) => p.x - HEX_SIZE));
+  const maxX = Math.max(...points.map((p) => p.x + HEX_SIZE));
+  const minY = Math.min(...points.map((p) => p.y - HEX_HALF_HEIGHT));
+  const maxY = Math.max(...points.map((p) => p.y + HEX_HALF_HEIGHT));
+  const offsetX = LAYOUT_MARGIN - minX;
+  const offsetY = LAYOUT_MARGIN - minY;
+  const shift = (p: HivePoint): HivePoint => ({
+    x: p.x + offsetX,
+    y: p.y + offsetY,
+  });
+
+  const root = shift(rawRoot);
   const groupPos = new Map<string, HivePoint>();
   model.groups.forEach((group, i) => {
-    groupPos.set(group, groupSlot(i));
+    const raw = rawGroups[i];
+    if (raw) {
+      groupPos.set(group, shift(raw));
+    }
   });
 
   const beePos = new Map<string, HivePoint>();
   const beeScale = new Map<string, number>();
   for (const group of model.groups) {
-    const centre = groupPos.get(group) ?? ROOT_POS;
+    const centre = groupPos.get(group) ?? root;
     const bees = model.agents.filter((agent) => agent.group === group);
-    const perRow = bees.length <= 2 ? bees.length : bees.length <= 4 ? 2 : 3;
+    const perRow = bees.length <= 1 ? 1 : bees.length <= 3 ? bees.length : 3;
     const rows = Math.max(1, Math.ceil(bees.length / perRow));
-    const scale = rows >= 3 ? 0.75 : rows === 2 ? 0.9 : 1;
-    const rowGap = 8.6 * scale;
+    const scale = 3.4 * (rows >= 3 ? 0.62 : rows === 2 ? 0.85 : 1);
+    const rowGap = rows >= 3 ? 18 : rows === 2 ? 24 : 0;
     bees.forEach((agent, i) => {
       const row = Math.floor(i / perRow);
       const inRow = Math.min(perRow, bees.length - row * perRow);
       const col = i % perRow;
-      const spacing = Math.min(8.4 * scale, 17 / Math.max(1, inRow));
+      const spacing = inRow >= 3 ? 27 : inRow === 2 ? 30 : 0;
       beePos.set(agent.id, {
         x: centre.x + (col - (inRow - 1) / 2) * spacing,
-        y: centre.y + 2.2 + (row - (rows - 1) / 2) * rowGap,
+        y: centre.y + 9 + (row - (rows - 1) / 2) * rowGap,
       });
       beeScale.set(agent.id, scale);
     });
   }
 
+  const width = maxX - minX + LAYOUT_MARGIN * 2;
+  const height = maxY - minY + LAYOUT_MARGIN * 2;
   return {
-    width: 100,
-    height: 100,
-    root: ROOT_POS,
+    width,
+    height,
+    root,
+    center: { x: width / 2, y: height / 2 },
     groupPos,
     beePos,
     beeScale,
-    hexRadius: 14,
+    hexRadius: HEX_SIZE,
+    hexPerimeter: HEX_SIZE * 6,
   };
 }
 
 /**
- * The arc a flight travels: a quadratic bowed away from the canvas centre,
- * so flights to the top group bow up and flights to a bottom group bow down
- * instead of all bending the same way.
+ * The arc a flight travels: a quadratic bowed away from the centre of the
+ * comb, so flights to the top group bow up and flights to a bottom group
+ * bow down instead of all bending the same way.
  */
-export function flightPath(from: HivePoint, to: HivePoint): string {
+export function flightPath(
+  from: HivePoint,
+  to: HivePoint,
+  centre: HivePoint,
+): string {
   const mid = { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 };
   const dx = to.x - from.x;
   const dy = to.y - from.y;
   const dist = Math.hypot(dx, dy) || 1;
-  // Outward normal: away from the middle of the canvas, falling back to the
+  // Outward normal: away from the middle of the comb, falling back to the
   // left-hand normal for a flight through the centre.
   let nx = -(dy / dist);
   let ny = dx / dist;
-  const awayX = mid.x - 50;
-  const awayY = mid.y - 48;
+  const awayX = mid.x - centre.x;
+  const awayY = mid.y - centre.y;
   if (nx * awayX + ny * awayY < 0) {
     nx = -nx;
     ny = -ny;
   }
-  const bow = dist * 0.16;
+  const bow = dist * 0.18;
   const cx = mid.x + nx * bow;
   const cy = mid.y + ny * bow;
   const r = (n: number) => Math.round(n * 100) / 100;

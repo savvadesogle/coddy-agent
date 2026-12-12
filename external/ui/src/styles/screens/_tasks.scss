@@ -730,11 +730,19 @@
 .hive-hex {
   fill: color-mix(in srgb, var(--text) 3%, transparent);
   stroke: mix-text(16%);
-  stroke-width: 0.5;
-  stroke-dasharray: 1.6 1.2;
+  stroke-width: 1.1;
+  stroke-dasharray: 5 4;
   transition:
     fill 0.3s ease,
     stroke 0.3s ease;
+}
+
+.hive-hex-progress {
+  fill: none;
+  stroke: var(--coddy-todo-completed);
+  stroke-width: 3.2;
+  stroke-linecap: round;
+  pointer-events: none;
 }
 
 .hive-hex.is-started {
@@ -755,30 +763,30 @@
 
 .hive-group-name {
   fill: var(--text);
-  font-size: 3.4px;
+  font-size: 10.5px;
   font-weight: 600;
 }
 
 .hive-group-count {
   fill: mix-text(55%);
-  font-size: 2.6px;
+  font-size: 8.5px;
 }
 
 .hive-root-name {
   fill: var(--text);
-  font-size: 3.2px;
+  font-size: 9.5px;
   font-weight: 600;
 }
 
 .hive-root-count {
   fill: mix-text(60%);
-  font-size: 2.4px;
+  font-size: 8px;
 }
 
 .hive-flight-arc {
   fill: none;
   stroke: var(--accent);
-  stroke-width: 0.55;
+  stroke-width: 1.3;
   stroke-linecap: round;
   opacity: 0.55;
 }
@@ -862,7 +870,9 @@
 
 .hive-bee-label {
   fill: mix-text(65%);
-  font-size: 2.2px;
+  /* In glyph units: the bee group scales this by its beeScale, so 1.9 lands
+     near 6.5 layout units, about the width of the bee itself. */
+  font-size: 1.9px;
 }
 
 .hive-event {
