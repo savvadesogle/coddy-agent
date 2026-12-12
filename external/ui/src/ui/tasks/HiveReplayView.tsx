@@ -315,21 +315,29 @@ function HiveStage(props: {
                   className="hive-hex-progress"
                   points={hexPoints(centre.x, centre.y, layout.hexRadius)}
                   strokeDasharray={`${(done / size) * layout.hexPerimeter} ${layout.hexPerimeter}`}
-                  transform={`rotate(-90 ${centre.x} ${centre.y})`}
+                  strokeDashoffset={-layout.hexRadius * 4}
                 />
               ) : null}
               <text
                 className="hive-group-name"
                 x={centre.x}
-                y={centre.y - layout.hexRadius * 0.52}
+                y={centre.y - layout.hexRadius * 0.55}
                 textAnchor="middle"
               >
-                {clip(group, 10)}
+                {wrapTitle(group, 11).map((line, li) => (
+                  <tspan key={li} x={centre.x} dy={li === 0 ? 0 : 8.4}>
+                    {line}
+                  </tspan>
+                ))}
               </text>
               <text
                 className="hive-group-count"
                 x={centre.x}
-                y={centre.y - layout.hexRadius * 0.3}
+                y={
+                  centre.y -
+                  layout.hexRadius *
+                    (wrapTitle(group, 11).length > 1 ? 0.16 : 0.3)
+                }
                 textAnchor="middle"
               >
                 {done}/{size}
@@ -337,6 +345,19 @@ function HiveStage(props: {
             </g>
           );
         })}
+
+        <polygon
+          className="hive-hex hive-hex-root"
+          points={hexPoints(layout.root.x, layout.root.y, layout.hexRadius)}
+        />
+        {snapshot.doneIds.size > 0 && model.agents.length > 0 ? (
+          <polygon
+            className="hive-hex-progress"
+            points={hexPoints(layout.root.x, layout.root.y, layout.hexRadius)}
+            strokeDasharray={`${(snapshot.doneIds.size / model.agents.length) * layout.hexPerimeter} ${layout.hexPerimeter}`}
+            strokeDashoffset={-layout.hexRadius * 4}
+          />
+        ) : null}
 
         <Flight
           event={current}
@@ -346,20 +367,24 @@ function HiveStage(props: {
         />
 
         <g
-          className="hive-root"
+          className="hive-root hive-bee-c0"
           transform={`translate(${layout.root.x},${layout.root.y})`}
         >
-          <polygon
-            className="hive-hex hive-hex-root"
-            points={hexPoints(0, 0, layout.hexRadius)}
-          />
-          <g transform="translate(0,-12) scale(5.2)">
-            <BeeGlyph />
+          <g transform="translate(-2,-8) scale(1.45)">
+            <BeeGlyph crown />
           </g>
-          <text className="hive-root-name" y={24} textAnchor="middle">
-            {clip(props.rootName, 12)}
+          <text className="hive-root-name" y={13} textAnchor="middle">
+            {wrapTitle(props.rootName, 13).map((line, li) => (
+              <tspan key={li} x={0} dy={li === 0 ? 0 : 8.4}>
+                {line}
+              </tspan>
+            ))}
           </text>
-          <text className="hive-root-count" y={36} textAnchor="middle">
+          <text
+            className="hive-root-count"
+            y={wrapTitle(props.rootName, 13).length > 1 ? 30 : 23}
+            textAnchor="middle"
+          >
             {t("tasks.hive.doneOf", {
               done: snapshot.doneIds.size,
               total: model.agents.length,
@@ -379,6 +404,7 @@ function HiveStage(props: {
               agent={agent}
               pos={pos}
               scale={layout.beeScale.get(agent.id) ?? 1}
+              labelMax={layout.beeLabelMax.get(agent.id) ?? 18}
               done={done}
               onOpenSession={props.onOpenSession}
             />
@@ -462,7 +488,7 @@ function Flight(props: {
   return (
     <g className="hive-flight" aria-hidden="true">
       <path className="hive-flight-arc" d={path} />
-      <circle className="hive-flight-dot" cx={point.x} cy={point.y} r={3.4} />
+      <circle className="hive-flight-dot" cx={point.x} cy={point.y} r={2.2} />
     </g>
   );
 }
@@ -471,6 +497,7 @@ function Bee(props: {
   agent: HiveAgent;
   pos: HivePoint;
   scale: number;
+  labelMax: number;
   done: boolean;
   onOpenSession: (sessionId: string) => void;
 }) {
@@ -489,7 +516,7 @@ function Bee(props: {
     <g
       className={cls}
       data-testid={`hive-bee-${agent.id}`}
-      transform={`translate(${props.pos.x},${props.pos.y}) scale(${props.scale})`}
+      transform={`translate(${props.pos.x},${props.pos.y})`}
       onClick={
         agent.sessionId
           ? () => props.onOpenSession(agent.sessionId as string)
@@ -505,42 +532,108 @@ function Bee(props: {
           .filter(Boolean)
           .join(" · ")}
       </title>
-      <BeeGlyph />
-      {agent.waiting && !props.done ? (
-        <circle className="hive-bee-wait" cx={3.4} cy={-2.6} r={1} />
-      ) : null}
-      <text className="hive-bee-label" y={4.2} textAnchor="middle">
-        {clip(agent.label, 8)}
+      <g transform={`scale(${props.scale})`}>
+        <BeeGlyph />
+        {agent.waiting && !props.done ? (
+          <circle className="hive-bee-wait" cx={9.2} cy={-6.4} r={1.6} />
+        ) : null}
+      </g>
+      <text
+        className="hive-bee-label"
+        y={5.4 * props.scale + 4.6}
+        textAnchor="middle"
+      >
+        {clip(agent.label, props.labelMax)}
       </text>
     </g>
   );
 }
 
-function BeeGlyph() {
+const BEE_BODY_PATH =
+  "M -7.5 0 C -7.5 -3.6 -4.6 -5.4 -0.6 -5.4 C 3.6 -5.4 7 -2.6 7.8 0 C 7 2.6 3.6 5.4 -0.6 5.4 C -4.6 5.4 -7.5 3.6 -7.5 0 Z";
+
+/**
+ * One bee at native size: a 15-unit body facing left, two translucent wings
+ * on top, two dark stripes on the abdomen, an eye in the head end, and a
+ * short stinger. The coordinator's bee wears the crown instead of antennae.
+ * Colours come from the `.hive-bee-c*` palette class on an ancestor.
+ */
+function BeeGlyph({ crown = false }: { crown?: boolean }) {
   return (
     <g className="hive-bee-glyph" aria-hidden="true">
       <ellipse
-        className="hive-bee-wing"
-        cx={-0.9}
-        cy={-2}
-        rx={1.8}
-        ry={1.15}
-        transform="rotate(-25 -0.9 -2)"
+        className="hive-bee-wing hive-bee-wing-back"
+        cx={4.4}
+        cy={-4.2}
+        rx={3.1}
+        ry={1.6}
+        transform="rotate(-38 4.4 -4.2)"
       />
       <ellipse
         className="hive-bee-wing"
-        cx={1.3}
-        cy={-2.1}
-        rx={1.6}
-        ry={1}
-        transform="rotate(20 1.3 -2.1)"
+        cx={1.6}
+        cy={-5}
+        rx={4.4}
+        ry={2.1}
+        transform="rotate(-38 1.6 -5)"
       />
-      <ellipse className="hive-bee-body" cx={0} cy={0.3} rx={3.1} ry={2.25} />
+      {crown ? (
+        <>
+          <path
+            className="hive-bee-crown"
+            d="M -7.2 -4.2 L -6.1 -9.6 L -4.5 -5.1 L -3.1 -9.2 L -1.8 -4.9 L -0.5 -8.6 L 0.4 -4.3 C -1.9 -3.3 -5.4 -3.3 -7.2 -4.2 Z"
+          />
+          <circle className="hive-bee-crown-tip" cx={-6.1} cy={-9.8} r={0.95} />
+          <circle className="hive-bee-crown-tip" cx={-3.1} cy={-9.4} r={0.95} />
+          <circle className="hive-bee-crown-tip" cx={-0.5} cy={-8.8} r={0.95} />
+        </>
+      ) : (
+        <>
+          <path
+            className="hive-bee-antenna"
+            d="M -6.2 -3.8 Q -7.6 -6.2 -8.6 -7.4"
+          />
+          <circle
+            className="hive-bee-antenna-tip"
+            cx={-8.7}
+            cy={-7.6}
+            r={0.75}
+          />
+          <path
+            className="hive-bee-antenna"
+            d="M -4.6 -4.6 Q -5.2 -7 -4.4 -8.4"
+          />
+          <circle
+            className="hive-bee-antenna-tip"
+            cx={-4.3}
+            cy={-8.6}
+            r={0.75}
+          />
+        </>
+      )}
+      <path
+        className="hive-bee-detail"
+        d="M 7.4 -0.8 L 10.7 0.35 L 7.4 1.2 Z"
+      />
+      <path className="hive-bee-body" d={BEE_BODY_PATH} />
+      <path
+        className="hive-bee-shade"
+        d="M -7.2 1.2 C -4.5 4.4 -0.5 5.2 2.2 4.7 C 4.8 4.2 6.9 2.2 7.7 0.2 C 6.7 2.9 4.2 4.9 0.4 5.2 C -3.4 5.5 -6.5 3.9 -7.2 1.2 Z"
+      />
+      <path
+        className="hive-bee-tail"
+        d="M 5.2 -3.1 C 6.3 -1.9 7.3 -0.8 7.8 0 C 7.3 0.9 6.3 2.2 5.2 3.1 C 5.6 1.2 5.6 -1.2 5.2 -3.1 Z"
+      />
       <path
         className="hive-bee-stripe"
-        d="M -1.3 -1.5 V 2.1 M 0.3 -1.9 V 2.3 M 1.8 -1.3 V 1.8"
+        d="M 0.1 -4.9 C 0.8 -2.2 0.8 2.2 0.1 4.9 L 2.7 4.7 C 3.2 2.1 3.2 -2.1 2.7 -4.7 Z"
       />
-      <circle className="hive-bee-head" cx={2.7} cy={0.1} r={1.15} />
+      <path
+        className="hive-bee-stripe"
+        d="M 3.1 -4 C 3.6 -2 3.6 2 3.1 4 L 5.3 3.2 C 5.7 1.3 5.7 -1.3 5.3 -3.2 Z"
+      />
+      <circle className="hive-bee-eye" cx={-4.7} cy={-0.5} r={1.05} />
+      <circle className="hive-bee-eye-hi" cx={-5.05} cy={-0.9} r={0.34} />
     </g>
   );
 }
@@ -614,6 +707,40 @@ function hexPoints(cx: number, cy: number, radius: number): string {
 function clip(text: string, max: number): string {
   const value = (text || "").trim();
   return value.length > max ? `${value.slice(0, max - 1)}…` : value;
+}
+
+/**
+ * Wraps a cell title onto at most two centred lines inside the hexagon, the
+ * way the reference does, instead of one line spilling past both edges. The
+ * second line is ellipsised when the title still does not fit.
+ */
+function wrapTitle(text: string, perLine: number): string[] {
+  const words = (text || "").trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0) {
+    return [""];
+  }
+  const lines: string[] = [];
+  let current = "";
+  for (const word of words) {
+    const candidate = current ? `${current} ${word}` : word;
+    if (candidate.length <= perLine || !current) {
+      current = candidate;
+    } else {
+      lines.push(current);
+      current = word;
+    }
+    if (lines.length === 2) {
+      break;
+    }
+  }
+  if (lines.length < 2 && current) {
+    lines.push(current);
+  }
+  if (lines.length === 1) {
+    return [clip(lines[0] ?? "", perLine * 2)];
+  }
+  lines[1] = clip(lines[1] ?? "", perLine);
+  return lines;
 }
 
 function ease(value: number): number {

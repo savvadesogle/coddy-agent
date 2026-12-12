@@ -50,7 +50,7 @@ export type HiveAgent = {
   /** The work itself, for the event card and the tooltip. */
   title: string;
   group: string;
-  /** Index of the group in first-appearance order; drives the bee colour. */
+  /** Palette slot of this bee, hashed from its task id; drives the hue. */
   colorIndex: number;
   startedAt: number;
   finishedAt: number | null;
@@ -166,12 +166,17 @@ export function buildHiveModel(
 
   for (const { task, startedAt } of runs) {
     const name = agentTaskName(task) || taskTitle(task);
-    let colorIndex = groupIndex.get(name);
-    if (colorIndex === undefined) {
-      colorIndex = groups.length;
-      groupIndex.set(name, colorIndex);
+    if (!groupIndex.has(name)) {
+      groupIndex.set(name, groups.length);
       groups.push(name);
     }
+    // Each bee carries its own hue (hashed from its stable task id), the way
+    // the video colours bees individually rather than by their group.
+    let colorIndex = 0;
+    for (let i = 0; i < task.id.length; i++) {
+      colorIndex = (colorIndex * 31 + task.id.charCodeAt(i)) >>> 0;
+    }
+    colorIndex %= 8;
     const childTitle = (titlesByTask[task.id] || "").trim();
     agents.push({
       id: task.id,
@@ -188,6 +193,26 @@ export function buildHiveModel(
       running: task.running,
       waiting: task.running && !!task.pending_permission,
     });
+  }
+
+  // Bees in one cell whose titles share a long prefix ("Review logic and
+  // lifecycle...", "Review assets...") would all clip to the same label;
+  // suffix the repeats inside their group so each bee stays distinguishable.
+  const labelCounts = new Map<string, number>();
+  for (const agent of agents) {
+    const key = `${agent.group}\0${agent.label.slice(0, 16)}`;
+    labelCounts.set(key, (labelCounts.get(key) ?? 0) + 1);
+  }
+  const labelSeen = new Map<string, number>();
+  for (const agent of agents) {
+    const key = `${agent.group}\0${agent.label.slice(0, 16)}`;
+    if ((labelCounts.get(key) ?? 0) > 1) {
+      const seen = (labelSeen.get(key) ?? 0) + 1;
+      labelSeen.set(key, seen);
+      if (seen > 1) {
+        agent.label = `${agent.label.slice(0, 10).trimEnd()}·${seen}`;
+      }
+    }
   }
 
   const order = new Map(agents.map((agent, i) => [agent.id, i]));
@@ -315,6 +340,8 @@ export type HiveLayout = {
   beePos: ReadonlyMap<string, HivePoint>;
   /** Scale of a bee glyph, shrunk when its hexagon holds several rows. */
   beeScale: ReadonlyMap<string, number>;
+  /** Max label characters per bee, from its row width, so labels never meet. */
+  beeLabelMax: ReadonlyMap<string, number>;
   /** Circumradius of one cell: the hexagons are `2 * hexRadius` wide. */
   hexRadius: number;
   /** Perimeter of one cell, for the progress stroke around it. */
@@ -331,6 +358,13 @@ const HEX_SIZE = 48;
 const HEX_GAP_SCALE = 1.035;
 const HEX_HALF_HEIGHT = (Math.sqrt(3) / 2) * HEX_SIZE;
 const LAYOUT_MARGIN = 14;
+/**
+ * Smallest viewBox the comb is fitted into. Without a floor a one-group hive
+ * fits a ~124-unit box that the panel upscales nearly threefold, blowing the
+ * type up with it; the floor keeps the on-screen scale near 1.3x.
+ */
+const MIN_LAYOUT_WIDTH = 270;
+const MIN_LAYOUT_HEIGHT = 235;
 
 /** Axial neighbours of the coordinator, in the order the video fills them. */
 const RING_SLOTS: { q: number; r: number }[] = [
@@ -402,8 +436,12 @@ export function layoutHive(model: HiveModel): HiveLayout {
   const maxX = Math.max(...points.map((p) => p.x + HEX_SIZE));
   const minY = Math.min(...points.map((p) => p.y - HEX_HALF_HEIGHT));
   const maxY = Math.max(...points.map((p) => p.y + HEX_HALF_HEIGHT));
-  const offsetX = LAYOUT_MARGIN - minX;
-  const offsetY = LAYOUT_MARGIN - minY;
+  const contentWidth = maxX - minX;
+  const contentHeight = maxY - minY;
+  const width = Math.max(contentWidth + LAYOUT_MARGIN * 2, MIN_LAYOUT_WIDTH);
+  const height = Math.max(contentHeight + LAYOUT_MARGIN * 2, MIN_LAYOUT_HEIGHT);
+  const offsetX = (width - contentWidth) / 2 - minX;
+  const offsetY = (height - contentHeight) / 2 - minY;
   const shift = (p: HivePoint): HivePoint => ({
     x: p.x + offsetX,
     y: p.y + offsetY,
@@ -420,28 +458,39 @@ export function layoutHive(model: HiveModel): HiveLayout {
 
   const beePos = new Map<string, HivePoint>();
   const beeScale = new Map<string, number>();
+  const beeLabelMax = new Map<string, number>();
   for (const group of model.groups) {
     const centre = groupPos.get(group) ?? root;
     const bees = model.agents.filter((agent) => agent.group === group);
-    const perRow = bees.length <= 1 ? 1 : bees.length <= 3 ? bees.length : 3;
+    // Two bees per row at most until the group is large: three abreast makes
+    // the labels meet each other (QA截图), whatever the glyph scale.
+    const perRow = bees.length <= 1 ? 1 : bees.length <= 4 ? 2 : 3;
     const rows = Math.max(1, Math.ceil(bees.length / perRow));
-    const scale = 3.4 * (rows >= 3 ? 0.62 : rows === 2 ? 0.85 : 1);
+    // Body is 15.3 units wide, a cell is 96: scale 1.5 lands the bee at
+    // ~24% of the cell width, the share the video draws. Multi-row cells
+    // shrink the glyph so bodies and labels still fit between the edges.
+    const scale =
+      rows >= 3 ? 1.0 : rows === 2 ? 1.18 : perRow >= 3 ? 1.3 : 1.48;
     const rowGap = rows >= 3 ? 18 : rows === 2 ? 24 : 0;
+    const rowBase = rows >= 3 ? 8 : 10;
     bees.forEach((agent, i) => {
       const row = Math.floor(i / perRow);
       const inRow = Math.min(perRow, bees.length - row * perRow);
       const col = i % perRow;
-      const spacing = inRow >= 3 ? 27 : inRow === 2 ? 30 : 0;
+      const spacing = inRow >= 3 ? 28 : inRow === 2 ? 32 : 0;
       beePos.set(agent.id, {
         x: centre.x + (col - (inRow - 1) / 2) * spacing,
-        y: centre.y + 9 + (row - (rows - 1) / 2) * rowGap,
+        // The bee row sits in the lower-middle of the cell, under the
+        // name/count header, as the video draws it.
+        y: centre.y + rowBase + (row - (rows - 1) / 2) * rowGap,
       });
       beeScale.set(agent.id, scale);
+      // At the label font (~4.3 units) a character is ~2.6 units wide, so
+      // the clip budget stays inside the bee's own column.
+      beeLabelMax.set(agent.id, inRow >= 3 ? 8 : inRow === 2 ? 10 : 18);
     });
   }
 
-  const width = maxX - minX + LAYOUT_MARGIN * 2;
-  const height = maxY - minY + LAYOUT_MARGIN * 2;
   return {
     width,
     height,
@@ -450,6 +499,7 @@ export function layoutHive(model: HiveModel): HiveLayout {
     groupPos,
     beePos,
     beeScale,
+    beeLabelMax,
     hexRadius: HEX_SIZE,
     hexPerimeter: HEX_SIZE * 6,
   };
