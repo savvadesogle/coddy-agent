@@ -41,7 +41,7 @@ func (a *Agent) callExtensionHost(ctx context.Context, request extensions.HostRe
 		return nil, errors.New("extension host is unavailable")
 	}
 	if request.Operation == "llm.models" {
-		return json.Marshal(map[string]any{"models": a.cfg.Models})
+		return json.Marshal(map[string]any{"models": a.cfg.ChatModels()})
 	}
 	host := &extensions.LocalHost{
 		Home:            a.cfg.Paths.Home,
@@ -93,7 +93,7 @@ func (a *Agent) promptExtensionSession(ctx context.Context, sessionID, text stri
 	}
 	return runner.HandleSessionPromptWithSender(ctx, acp.SessionPromptParams{
 		SessionID: sessionID, Prompt: []acp.ContentBlock{{Type: acp.ContentTypeText, Text: text}},
-	}, a.server, &session.PromptRunOpts{})
+	}, a.server, &session.PromptRunOpts{NonUserPrompt: true})
 }
 
 func (a *Agent) writeExtensionAsset(name, mimeType string, data []byte) (string, error) {

@@ -1,7 +1,9 @@
 package session
 
 import (
+	"bytes"
 	"errors"
+	"image/color"
 	"os"
 	"path/filepath"
 	"testing"
@@ -9,6 +11,50 @@ import (
 	"github.com/EvilFreelancer/coddy-agent/internal/acp"
 	"github.com/EvilFreelancer/coddy-agent/internal/llm"
 )
+
+func TestRewindKeepsToolImageAssets(t *testing.T) {
+	for _, action := range []string{"undo", "expire"} {
+		t.Run(action, func(t *testing.T) {
+			mgr, fs := newTestManager(t)
+			st := newRewindState(t, mgr, fs, "s1", userMsgs("first", "second"))
+			dir := st.GetPersistedSessionDir()
+			picture := pngBytes(t, 2, 2, color.Black)
+			asset, thumb, err := SaveToolImageAsset(dir, "shot.png", "image/png", picture)
+			if err != nil || thumb == "" {
+				t.Fatalf("save picture: asset=%q thumbnail=%q err=%v", asset, thumb, err)
+			}
+			st.AddMessage(llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "read_image", Name: "read"}}})
+			st.AddMessage(llm.Message{Role: llm.RoleTool, ToolCallID: "read_image", ImageParts: []llm.ImagePart{{Name: "shot.png", MIMEType: "image/png", FilePath: asset}}})
+			checkAssets := func() {
+				t.Helper()
+				got, err := ReadToolImageAsset(dir, filepath.Base(asset), int64(len(picture)))
+				if err != nil || !bytes.Equal(got, picture) {
+					t.Fatalf("picture changed or disappeared: %v", err)
+				}
+				if _, err := os.Stat(thumb); err != nil {
+					t.Fatalf("thumbnail disappeared: %v", err)
+				}
+			}
+			if _, err := mgr.RewindSession("s1", 1); err != nil {
+				t.Fatal(err)
+			}
+			checkAssets()
+			st.AddMessage(llm.Message{Role: llm.RoleUser, Content: "edited"})
+			if action == "undo" {
+				if _, err := mgr.UndoRewind("s1"); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				st.AddMessage(llm.Message{Role: llm.RoleUser, Content: "follow-up"})
+				retireStaleRewindUndo(st)
+				if _, err := os.Stat(filepath.Join(dir, rewindUndoDirName)); !os.IsNotExist(err) {
+					t.Fatalf("undo snapshot should be retired: %v", err)
+				}
+			}
+			checkAssets()
+		})
+	}
+}
 
 func contents(msgs []llm.Message) []string {
 	out := make([]string, len(msgs))
@@ -308,5 +354,56 @@ func TestStaleRewindUndoIsRetired(t *testing.T) {
 	retireStaleRewindUndo(st)
 	if _, err := os.Stat(undoDir); !os.IsNotExist(err) {
 		t.Fatalf("a snapshot a prompt moved past must leave the bundle: %v", err)
+	}
+}
+
+func TestRewindUndoInvalidatesContextBreakdown(t *testing.T) {
+	mgr, fs := newTestManager(t)
+	st := newRewindState(t, mgr, fs, "s1", userMsgs("hello", "world"))
+	dir := st.GetPersistedSessionDir()
+	usage := TokenUsageTotals{InputTokens: 10, OutputTokens: 5, TotalTokens: 15}
+	turn := TokenUsageTurn{TurnIndex: 1, InputTokens: 10, OutputTokens: 5, TotalTokens: 15}
+	check := func(rewrite func() (uint64, error)) {
+		t.Helper()
+		b := &ContextBreakdown{EstimatedTotal: 600, ProviderInputTokens: 550, ProviderEstimateTokens: 600, ProviderModel: "m"}
+		st.SetLastContextBreakdown(b)
+		if err := WriteSessionStats(dir, SessionStats{TokenUsageTotal: usage, TokenUsageByTurn: []TokenUsageTurn{turn}, ContextBreakdown: b}); err != nil {
+			t.Fatal(err)
+		}
+		release := mgr.markTurnActive("s1")
+		_, err := rewrite()
+		release()
+		if !errors.Is(err, ErrSessionTurnActive) || st.GetLastContextBreakdown() == nil {
+			t.Fatalf("refusing an active turn must keep the measurement: %v", err)
+		}
+		if _, err := rewrite(); err != nil {
+			t.Fatal(err)
+		}
+		stats, err := ReadSessionStats(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.GetLastContextBreakdown() != nil || stats.ContextBreakdown != nil {
+			t.Fatal("history rewrite kept a stale measurement")
+		}
+		if stats.TokenUsageTotal != usage || len(stats.TokenUsageByTurn) != 1 || stats.TokenUsageByTurn[0] != turn {
+			t.Fatalf("history rewrite changed billed usage: %+v", stats)
+		}
+	}
+	check(func() (uint64, error) { return mgr.RewindSession("s1", 1) })
+	st.AddMessage(llm.Message{Role: llm.RoleUser, Content: "edited world"})
+	check(func() (uint64, error) { return mgr.UndoRewind("s1") })
+}
+
+func TestRewindUndoIgnoresAnInterruptionRecord(t *testing.T) {
+	mgr, fs := newTestManager(t)
+	st := newRewindState(t, mgr, fs, "s1", userMsgs("first", "second"))
+	if _, err := mgr.RewindSession("s1", 1); err != nil {
+		t.Fatal(err)
+	}
+	st.AddMessage(llm.Message{Role: llm.RoleUser, Content: "edited"})
+	st.AddMessage(llm.Message{Role: llm.RoleUser, Content: "The person interrupted the edited request.", InterruptedTurn: true})
+	if _, err := mgr.UndoRewind("s1"); err != nil {
+		t.Fatalf("interruption record invalidated the undo: %v", err)
 	}
 }

@@ -1,6 +1,8 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, expect, test } from "vitest";
+import { setLocale } from "../i18n/i18n";
+import { objectSectionGroups } from "./SettingsSection";
 import {
   act,
   cleanup,
@@ -17,6 +19,8 @@ import {
   type SchemaFormGroup,
 } from "./SchemaForm";
 import { SETTINGS_REVEAL_EVENT } from "./settingsReveal";
+import { modelFormGroups } from "./SettingsSection";
+import { AGENT_SCHEMA } from "./settingsServer.fakes";
 
 afterEach(cleanup);
 
@@ -190,6 +194,11 @@ test("a folded group carries its description behind the (i) by its legend", () =
   );
   // And it is the legend's own hint, not a paragraph under the name.
   expect(legend.textContent).not.toContain("What one process lends another.");
+  const toggle = within(legend).getByRole("button", { name: "Advanced" });
+  fireEvent.click(within(legend).getByTestId("field-hint"));
+  expect(toggle).toHaveAttribute("aria-expanded", "false");
+  fireEvent.click(within(legend).getByText("Advanced"));
+  expect(toggle).toHaveAttribute("aria-expanded", "true");
 });
 
 test("a collapsible group starts folded and opens from its legend", () => {
@@ -337,6 +346,20 @@ test("every drawn field is a box of its own that carries its anchor, an override
   expect(group.tagName).toBe("FIELDSET");
   expect(group).not.toHaveClass("settings-field");
   expect(group).toContainElement(timeout);
+});
+
+test("image generation follows multimodal inside the Model fieldset", () => {
+  const { container } = render(
+    <Harness
+      domain="models"
+      schema={AGENT_SCHEMA.properties!.models!.items!}
+      groups={modelFormGroups()}
+    />,
+  );
+  const model = boxOf(container, "group:models:model");
+  expect(boxOf(model, "models:multimodal").nextElementSibling).toBe(
+    boxOf(model, "models:image_generation"),
+  );
 });
 
 test("a field an override hides draws no box", () => {
@@ -497,4 +520,61 @@ test("a fold hears a reveal asked the moment it is in the page, before its passi
       env.IS_REACT_ACT_ENVIRONMENT = actEnvironment;
     }
   }
+});
+
+const dashboardSchema = {
+  type: "object",
+  "x-coddy-property-order": [
+    "enable",
+    "show_provider_limits",
+    "idle_window_hours",
+    "refresh_interval_seconds",
+  ],
+  properties: {
+    enable: {
+      type: "boolean",
+      title: "Show the dashboard",
+      description: "Show the Dashboard screen in the web UI.",
+    },
+    idle_window_hours: {
+      type: "integer",
+      title: "Idle window (hours)",
+      description: "How long a finished session stays in the done column.",
+    },
+    show_provider_limits: { type: "boolean", default: true },
+    refresh_interval_seconds: { type: "integer", default: 10 },
+  },
+} as unknown as JsonSchema;
+
+test("dashboard settings are one fieldset with all controls inside it", () => {
+  setLocale("ru");
+  const { container } = render(
+    <Harness
+      schema={dashboardSchema}
+      groups={objectSectionGroups("dashboard") ?? []}
+      domain="dashboard"
+      initial={{ enable: true, idle_window_hours: 24 }}
+    />,
+  );
+  expect(blocks(container)).toEqual(["FS:Настройки дашборда"]);
+  const box = screen.getByTestId("settings-group-dashboard");
+  expect(box.tagName).toBe("FIELDSET");
+  expect(
+    within(box).getByRole("switch", { name: "Показывать дашборд" }),
+  ).toBeChecked();
+  expect(
+    within(box).getByRole("switch", { name: "Показывать лимиты провайдеров" }),
+  ).toBeChecked();
+  expect(
+    within(box).getByRole("spinbutton", { name: "Завершённые сессии (часы)" }),
+  ).toHaveValue(24);
+  expect(
+    within(box).getByRole("spinbutton", {
+      name: "Интервал обновления (секунды)",
+    }),
+  ).toHaveValue(10);
+  expect(
+    container.querySelector(".settings-schema-root > .settings-field"),
+  ).toBeNull();
+  setLocale("en");
 });

@@ -29,11 +29,14 @@ func newTwoProcesses(t *testing.T) *twoProcesses {
 	t.Helper()
 	p := &twoProcesses{root: t.TempDir(), cwd: t.TempDir(), seen: map[string]int{}}
 	runner := func(name string) session.AgentRunner {
-		return func(_ context.Context, st *session.State, prompt []acp.ContentBlock, _ acp.UpdateSender) (string, error) {
+		return func(ctx context.Context, st *session.State, prompt []acp.ContentBlock, _ acp.UpdateSender) (string, error) {
 			text := prompt[0].Text
 			p.mu.Lock()
 			p.seen[text] = len(st.GetMessages())
 			p.mu.Unlock()
+			if record := st.HTTPModelTurnRecorder(ctx); record != nil {
+				record()
+			}
 			st.AddMessage(llm.Message{Role: llm.RoleUser, Content: text})
 			st.AddMessage(llm.Message{Role: llm.RoleAssistant, Content: name + ": " + text})
 			return string(acp.StopReasonEndTurn), nil
@@ -126,6 +129,85 @@ func TestTurnRereadsASessionAnotherProcessChanged(t *testing.T) {
 	p.prompt(t, p.a, id, "four")
 	if got := p.seenAtStart("four"); got != 6 {
 		t.Fatalf("a began its turn on %d messages, want the 6 on disk", got)
+	}
+}
+
+func TestTurnDetectsReplacedMetaWithSameSizeAndTime(t *testing.T) {
+	p := newTwoProcesses(t)
+	id := p.startShared(t)
+	path := filepath.Join(p.root, id, "session.json")
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a second atomic save within one filesystem clock tick.
+	updated := strings.Replace(string(data), `"mode": "agent"`, `"mode": "plan" `, 1)
+	if updated == string(data) {
+		t.Fatal("missing initial agent mode")
+	}
+	tmp := path + ".new"
+	if err := os.WriteFile(tmp, []byte(updated), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(tmp, before.ModTime(), before.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+		t.Fatal("replacement must preserve metadata size and modification time")
+	}
+	live := p.b.SessionByID(id)
+	unlock, err := p.b.AcquireComposerTurnLock(id, live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	if got := live.GetMode(); got != "plan" {
+		t.Fatalf("mode after metadata replacement = %q, want plan", got)
+	}
+}
+
+func TestTurnRefreshesHTTPWakeProfileDespiteAnUnrelatedSave(t *testing.T) {
+	p := newTwoProcesses(t)
+	id := p.startShared(t)
+	ctx := context.Background()
+	liveB := p.b.SessionByID(id)
+	postOnA := func(profile session.HTTPWakeProfile) {
+		t.Helper()
+		_, err := p.a.HandleSessionPromptWithSender(ctx, acp.SessionPromptParams{
+			SessionID: id,
+			Prompt:    []acp.ContentBlock{{Type: acp.ContentTypeText, Text: "switch HTTP client"}},
+		}, noopSender{}, &session.PromptRunOpts{HTTPWakeProfile: &profile})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, profile := range []session.HTTPWakeProfile{{WebUI: true, Worktree: true}, {}} {
+		postOnA(profile)
+		for _, mode := range []string{"plan", "agent"} {
+			if err := p.b.HandleSessionSetMode(ctx, acp.SessionSetModeParams{SessionID: id, ModeID: mode}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		unlock, err := p.b.AcquireComposerTurnLock(id, liveB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := liveB.HTTPWakeProfile()
+		unlock()
+		if got != profile {
+			t.Fatalf("profile after refresh = %+v, want %+v", got, profile)
+		}
 	}
 }
 

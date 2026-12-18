@@ -27,11 +27,25 @@ Reference: https://arxiv.org/abs/2210.03629
 Templates are **`internal/prompts/agent.md`**, **`plan.md`**, and **`ask.md`** (embedded by default or overridden via **`prompts.dir`**). They use Go **`text/template`**.
 
 ![The request Coddy sends the model, top to bottom: the tool definitions, the blocks of the system message, the history and the turn context, each marked with what changes it](../assets/diagrams/system-prompt.png)
-*The logical request blocks and the events that change them. The system text stays fixed until one of its inputs changes. The turn context is appended after the history.*
+*The logical request blocks. The trailing block shows the legacy layout; Responses models with dynamic instructions split runtime guidance from user data.*
 
-For requests to the official Codex backend, Coddy puts the assembled system text in the first
-item of `input`, with the `developer` role, and omits the top-level `instructions` field.
-Custom Codex endpoints and other Responses providers keep their existing request format.
+For Responses models with `dynamic_instructions`, the first `input` item is a `developer` message.
+It contains the rendered mode template, standing project rules, session notes, environment, hook
+context from `SessionStart` and `UserPromptSubmit`, and the surface's standing instructions.
+Tool definitions travel separately in `tools`. Changes to these inputs can still break the prefix.
+
+The Web UI's Worktree policy and the working directory in a **bundled** template are not part of
+that first item. When Worktree is enabled in the Web UI and available in the Git workspace,
+its policy is in runtime instructions even before `worktree_open`; the next step sees the new
+directory. A workspace switch still reloads project instructions. If
+they differ, the prefix also differs. A template under `prompts.dir` keeps `{{.CWD}}` wherever it
+renders it, so a change of directory still changes its leading text. In a Git workspace this line
+can duplicate the live path in the runtime context. `prompts.dir` replaces the mode template; it
+does not change where Coddy sends its other prompt blocks.
+
+Without dynamic instructions, the directory line and Worktree policy keep their legacy placement.
+The official Codex endpoint still gets standing text as a `developer` item. Other Responses
+endpoints without this capability get it in top-level `instructions`.
 
 Rendered order matches the markdown files roughly as follows:
 
@@ -69,12 +83,10 @@ Context estimates count the complete serialized native definitions, including na
 
 ### The system prompt is frozen for the turn
 
-The system message is rendered **once per turn**, by **`buildSystemPromptParts`**
-(**`internal/agent/system_prompt.go`**), and every step of the ReAct loop then sends that same
-message back byte for byte. Nothing rewrites **`messages[0]`** between the steps, except a template under
-**`prompts.dir`** that prints the clock or the checklist itself (see the end of the next section). A
-turn that stopped on a permission prompt renders it again when the answer resumes the turn
-(**`ResumeAfterPermission`**).
+**`buildSystemPromptParts`** (**`internal/agent/system_prompt.go`**) builds the system message at the
+start of a turn. Ordinary steps repeat it byte for byte. A workspace switch or compaction can
+rebuild it; so can toolset changes and resuming after a permission prompt. A template that prints
+the clock or checklist rebuilds it on every step (see the next section).
 
 The reason is the provider's prompt cache. A provider caches a request by its **prefix** - the tool
 definitions, then the messages from the start - and the first byte that differs from the previous
@@ -86,36 +98,43 @@ matter how much identical history follows.
 
 ### The turn context block
 
-What does move while a turn runs travels **after** the replayed history, as one trailing `user`
-message built by **`buildTurnContext`** (**`internal/agent/turn_context.go`**):
+Coddy builds `<turn_context>` at the send boundary in **`internal/agent/turn_context.go`**. The block
+is never stored in the transcript. Where it goes depends on the adapter:
 
-```
-<turn_context>
-Runtime state refreshed by Coddy for this step. It is not a message from the user; do not answer it, just take it into account.
+| Request path | What Coddy sends |
+| --- | --- |
+| Legacy | One trailing `user` message with the clock, Git workspace, current checklist in agent mode, running background tasks, and any extra runtime data. |
+| Responses with dynamic instructions | Top-level `instructions` with host guidance, the clock and validated workspace facts. Coddy sends the checklist count and the IDs of running or queued tasks. When the relevant tools are available, the model can read the details with `coddy_todo_plan_read` or `background_list` (`background_output` reads a task's output by ID). |
+| User data with dynamic instructions | A trailing `user` item only when there is data to send: unvalidated Git paths or refs, browser panel context, `FirstPrompt` hook output, extension prompt context, or checklist and task details that the model cannot read with a tool. This text carries only user-message authority. |
+| Responses with lossless replay and fixed instructions | Fixed standing instructions and a compact `user` item for current state. The first item contains all groups; later items contain only the groups that changed. |
 
-## Current UTC time
-2026-09-15T11:39:03Z
+The clock is stamped with the system prompt and reused until it is rebuilt. Validated Git facts
+include the current directory, main checkout, default branch when known, and linked worktree status.
+For bundled templates
+in a non-Git workspace, Coddy also supplies the validated working directory in dynamic
+`instructions`. If the path fails validation, tools still resolve relative paths from the current
+directory; `print_tree` with no path reports the exact path when that tool is offered. Custom
+mode templates do not get this non-Git fallback automatically.
 
-## Current todo checklist
-- [ ] ...
-</turn_context>
-```
+`dynamic_instructions` and `lossless_replay` are separate Responses capabilities. Changing only
+host runtime `instructions` does not change Coddy's ordered-input fingerprint. A trailing `user`
+item, even though it leaves the preceding prefix unchanged, is part of the original request's
+fingerprint. When it is absent from the replayed history, Coddy cannot reuse the response's opaque
+items and falls back to the canonical transcript. That is different from a provider cache miss;
+matching the fingerprint does not guarantee a cache hit on the provider.
 
-- the **wall clock**, always - stamped once when the turn's prompt was rendered and reused by every
-  step of that turn, because the lane re-issues a step that produced nothing and that replay has to
-  be the request that failed, byte for byte (*Empty-assistant re-issue* under
-  [Loop Steps](#loop-steps));
-- the **todo checklist** (markdown from **`internal/tools/todo.FormatPlanMarkdown`** over
-  **`session.Plan`**), when the session has one - so a **`coddy_todo_*`** call in this turn is
-  reflected on the very next step;
-- the **background tasks still running** in this session, one line each in the wording of
-  **`background_list`** (**`backgroundTasksSection`**, [background-tasks.md](../features/background-tasks.md)),
-  so the model knows what it left running without a call. Finished and system tasks are left out,
-  and the section is not written with **`tools.background.enable`** false.
+With fixed instructions, Coddy stores the new runtime item with the completed response in the private session bundle. If the prefix, assistant row and provider scope match, Coddy replays that item before the original response items. An omitted group is unchanged; an empty group clears its earlier state. Arbitrary temporary data is not kept in this history.
 
-The block is never persisted: it is appended at the **`provider.Stream`** send boundary, next to the
-result eviction projection, and the working message slice the loop keeps appending to never sees
-it. Changes in this block leave the preceding prefix available for the provider to reuse.
+With fixed instructions, Coddy checks the loaded, trusted hooks for tool calls and subagent
+starts before continuing a replay chain. A change to their effective configuration starts a new
+chain. For project hooks, Coddy also checks the workspace scripts covered by the trust receipt.
+For user hooks, the fingerprint covers the loaded declaration. Editing a user hook script without
+changing its declaration does not start a new chain.
+
+Coddy does not run hooks to compute the fingerprint or reuse their decisions. It checks each new
+tool call against the current execution rules. Coddy sends the full runtime block if it cannot
+identify the hook policy or if synchronous hooks could intercept every available tool that reads
+the required runtime data.
 
 A **rule a tool call activates** - a glob rule whose pattern matches a file the call reads or writes,
 the nested **`AGENTS.md`** and **`DESIGN.md`** of the folders it enters - is not in the block. It
@@ -132,12 +151,27 @@ generation of the session (**`standingParts`**, **`session.RulesPrompt`**), so a
 edited mid-session does not move **`messages[0]`** either; a compaction starts the next generation.
 See [Rules and the prompt cache](../features/rules.md#rules-and-the-prompt-cache).
 
-**`UTCNow`** and **`TodoList`** stay available to a template under **`prompts.dir`**, which may still
-render them - at the cost of that cache, on every request. Such a template gets no clock and no
-checklist after the history. Its block still carries every other applicable section the template
-does not print: git workspace facts, running background tasks, surface turn context and the
-one-time enrichment of a `FirstPrompt` hook on the requests of the first turn. It is omitted only
-when none of those sections applies.
+A custom template that references **`{{.UTCNow}}`** or **`{{.TodoList}}`** is re-rendered before each
+model call. Coddy omits **both** clock and checklist from runtime in that case, even if the
+template references only one of them. Other applicable sections still arrive. The reference check
+uses the template source, not the rendered result, so even a reference in an unexecuted branch can
+select this behavior. Leaving both out lets the runtime supply them without changing the leading
+system text.
+
+There is no `turn_context` template file or setting. The host owns the wrapper, section order and
+which data stays out of developer instructions. The supported additions are:
+
+- A [v2 extension](../features/extensions.md#extensions-api-v2) can declare `contributes.prompt_context`
+  and return `context` text from `prompt.context` for its selected modes. Coddy calls the enabled
+  backend when it builds runtime context. Each invocation has a two-second deadline; text over
+  16 KiB is discarded. The extension adds data but cannot replace a host section or raise the
+  text's authority.
+- A [`FirstPrompt` hook](../features/hooks.md) can add data to the first accepted turn. It is not a
+  per-step callback. `SessionStart` and `UserPromptSubmit` hook context instead goes in the system
+  message and can change the leading prefix.
+- A surface integrated in Go can supply a turn-only `session.PromptRunOpts.SurfaceTurnContext`
+  section. The browser panel uses this mechanism. It is not an arbitrary text field in HTTP
+  metadata. Like extension and `FirstPrompt` text, it remains user data.
 
 ### The other half: result eviction
 
@@ -454,7 +488,8 @@ messages: [
    calls including transport-layer retries), `transport_retries`, `call_reason`
    (one of `step`, `empty_reissue`, `empty_nudge`, `output_limit_nudge`,
    `first_token_retry`, `provider_recovery`, `loop_guard`, `quota_reset_wait`,
-   `stop_hook`, `queued_followup`, `context_overflow_recovery`), and
+   `stop_hook`, `queued_followup`, `context_compaction`, `responses_context_compaction`,
+   `context_overflow_recovery`), and
    `retries_remaining` (budget slots left after this call). Completion and usage
    records also carry `session` and a process-monotonic `call_id`. With the agent
    debug component enabled, `request_latency.go` emits correlated local, HTTP
@@ -499,7 +534,7 @@ Embedded **`plan.md`** keeps the default **registry** surface read-oriented (no 
 Representative builtins exposed to the LLM (registry allowlist):
 
 - `read`, `keep_result`, `glob`, `grep`, `print_tree`
-- `websearch`, `webfetch`
+- `websearch`, `webfetch`, `http_request` (`GET` and `HEAD` only, no body, file uploads or `output_file`)
 - `run_command` with `background_list`, `background_output`, `background_wait`, `background_stop`
 - `plan_write`, `plan_list`, `plan_read`
 
@@ -509,7 +544,7 @@ Plus MCP tools (**`serverName__toolName`**). The allowlist is also enforced at e
 
 ### Ask Mode
 
-Embedded **`ask.md`** describes a read-only assistant: it answers from the repository and the web and never mutates anything. The registry allowlist (**`internal/agent.ToolSetForMode("ask")`**) is **`read`**, **`keep_result`**, **`glob`**, **`grep`**, **`print_tree`**, **`websearch`**, **`webfetch`**, **`question`**, **`load_skill`**, **`coddy_docs_search`** and **`coddy_docs_read`**; there is no shell, no plan, todo or config tool, no **`spawn_agent`**, and **MCP** tools are never appended. As in plan mode the allowlist is also enforced at execution time, so a call replayed from history is refused with a read-only notice; ask refuses MCP tool names there, while plan lets them through to the MCP layer. A plan mention or **`runPlanSlug`** metadata never starts a plan run in ask mode. A subagent child never runs in ask mode unless its parent's turn was already in ask mode, which cannot spawn; a memory child spawned while the session is read-only is built recall-only, with the three read-only tools of its six (**`memory.ToolNames(true)`**, [memory.md](../features/memory.md)).
+Embedded **`ask.md`** directs the assistant to answer from the repository and web without making changes. The registry allowlist (**`internal/agent.ToolSetForMode("ask")`**) includes **`read`**, **`keep_result`**, **`glob`**, **`grep`**, **`print_tree`**, **`websearch`**, **`webfetch`**, **`http_request`**, **`question`**, **`load_skill`**, **`coddy_docs_search`**, **`coddy_docs_read`** and **`run_evals_tool`**. `http_request` follows the same method and argument limits as in Plan. There is no shell, plan, todo or config tool and no **`spawn_agent`**. Enabled tools of connected MCP servers are offered directly and to scripts; MCP writes are not technically prevented. The builtin allowlist is enforced at execution time, while MCP names pass to the MCP layer. A plan mention or **`runPlanSlug`** metadata never starts a plan run in ask mode. A subagent child never runs in ask mode unless its parent's turn was already in ask mode, which cannot spawn; a memory child spawned while the session is read-only is built recall-only, with the three read-only tools of its six (**`memory.ToolNames(true)`**, [memory.md](../features/memory.md)).
 
 ## Built-in Tools Specification
 
@@ -542,6 +577,7 @@ Plan entries are updated as the agent progresses:
 
 - LLM API error: draw from the `agent.llm_retry_max` shared per-step budget (default 3; explicit 0 disables); transport retries, first-token re-issues, no-answer recoveries, and the output-limit recovery share the same pool; the budget resets on tool progress and is not a per-turn lifetime cap on all LLM calls
 - LLM stream stalled (no bytes after the first ones for `llm_stream_idle_timeout_ms`): persist the partial answer, fail turn with the stall named; retried within the remaining shared budget only when nothing was delivered
+- When a valid Responses stream ends with `content_filter`, Coddy keeps any allowed answer text. Already announced tool calls that the filter prevents from running get status `failed` in the session. Coddy excludes them from the history it sends to the model.
 - Tool execution error: return error as observation, let LLM decide next step
 - Permission denied: return "permission denied" observation
 - Tool timeout: return "timeout" observation after configured timeout

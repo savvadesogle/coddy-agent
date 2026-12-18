@@ -17,6 +17,7 @@ import (
 	"github.com/EvilFreelancer/coddy-agent/internal/llm"
 	"github.com/EvilFreelancer/coddy-agent/internal/platform"
 	"github.com/EvilFreelancer/coddy-agent/internal/tools/todo"
+	"github.com/EvilFreelancer/coddy-agent/internal/workspace"
 )
 
 // MessagesFileName is the transcript file inside a session bundle; hooks
@@ -55,6 +56,7 @@ type FileStore struct {
 
 	listMetaMu    sync.Mutex
 	listMetaCache map[string]cachedListMeta
+	searchCache   transcriptSearchCache
 
 	// childMu guards the index of nested bundles: the id of every session
 	// found inside another one, mapped to the directory it lives in.
@@ -163,7 +165,7 @@ func spliceMessages(prev []byte, added []llm.Message) ([]byte, bool) {
 	out := make([]byte, 0, len(prev)+len(added)*1024)
 	out = append(out, prev[:len(prev)-len(messagesFileTail)]...)
 	for i := range added {
-		frag, err := json.MarshalIndent(added[i], "    ", "  ")
+		frag, err := json.MarshalIndent(bundleMessage{Message: added[i], Replay: added[i].ResponsesReplay}, "    ", "  ")
 		if err != nil {
 			return nil, false
 		}
@@ -411,7 +413,8 @@ type SessionMeta struct {
 	Mode    string `json:"mode"`
 	// AdditionalDirectories are the extra workspace roots the session carries
 	// on top of CWD, in the order the client sent them.
-	AdditionalDirectories []string `json:"additionalDirectories,omitempty"`
+	AdditionalDirectories []string         `json:"additionalDirectories,omitempty"`
+	WorkspaceGroup        *workspace.Group `json:"workspaceGroup,omitempty"`
 	// ACPSystemPrompt is the system-level block the client supplied when it
 	// opened the session (ACP systemPrompt, append mode). It is kept with the
 	// session, so a client that reopens it without resending the block keeps
@@ -443,6 +446,8 @@ type SessionMeta struct {
 	// messenger gateway is holding, "print" (PrintOrigin) for a run of
 	// one-shot print mode, which the listings leave out unless asked.
 	Origin string `json:"origin,omitempty"`
+	// HTTPWakeProfile is rendered only by the HTTP wake host.
+	HTTPWakeProfile HTTPWakeProfile `json:"httpWakeProfile,omitzero"`
 	// Pinned keeps a session at the top of every listing; PinnedAt records when.
 	Pinned     bool   `json:"pinned,omitempty"`
 	PinnedAt   string `json:"pinnedAt,omitempty"`
@@ -521,6 +526,46 @@ type messagesFileData struct {
 	Version   int           `json:"version"`
 	RewriteID string        `json:"rewriteId,omitempty"`
 	Messages  []llm.Message `json:"messages"`
+}
+
+// Replay metadata belongs to the local session bundle, not to the transcript
+// JSON shared by extensions, exports, or other consumers of llm.Message.
+type bundleMessage struct {
+	llm.Message
+	Replay *llm.ResponsesReplay `json:"responses_replay,omitempty"`
+}
+
+type bundleMessages struct {
+	Version   int             `json:"version"`
+	RewriteID string          `json:"rewriteId,omitempty"`
+	Messages  []bundleMessage `json:"messages"`
+}
+
+func (m messagesFileData) MarshalJSON() ([]byte, error) {
+	var rows []bundleMessage
+	if m.Messages != nil {
+		rows = make([]bundleMessage, len(m.Messages))
+		for i, row := range m.Messages {
+			rows[i] = bundleMessage{Message: row, Replay: row.ResponsesReplay}
+		}
+	}
+	return json.Marshal(bundleMessages{Version: m.Version, RewriteID: m.RewriteID, Messages: rows})
+}
+
+func (m *messagesFileData) UnmarshalJSON(data []byte) error {
+	var wire bundleMessages
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	m.Version, m.RewriteID, m.Messages = wire.Version, wire.RewriteID, nil
+	if wire.Messages != nil {
+		m.Messages = make([]llm.Message, len(wire.Messages))
+		for i, row := range wire.Messages {
+			m.Messages[i] = row.Message
+			m.Messages[i].ResponsesReplay = row.Replay
+		}
+	}
+	return nil
 }
 
 type uiLogFileData struct {
@@ -637,14 +682,7 @@ func (f *FileStore) readSnapshotAt(dir, sessionID string) (*LoadedSnapshot, erro
 		_ = json.Unmarshal(b, &history)
 	}
 
-	var uiEntries []UILogEntry
-	ulPath := filepath.Join(dir, uiLogFile)
-	if b, readErr := os.ReadFile(ulPath); readErr == nil {
-		var wrap uiLogFileData
-		if jsonErr := json.Unmarshal(b, &wrap); jsonErr == nil {
-			uiEntries = wrap.Entries
-		}
-	}
+	uiEntries := readUILog(dir)
 
 	var plan []acp.PlanEntry
 	activePath := ActiveTodoPath(dir)
@@ -763,10 +801,12 @@ func (f *FileStore) MarkSessionActivityRead(sessionID string, live ...*State) (a
 
 // SessionListEntry describes one row for CLI or session/list (subset of ACP SessionInfo).
 type SessionListEntry struct {
-	SessionID string
-	CWD       string
-	Title     string
-	UpdatedAt string
+	SessionID          string
+	CWD                string
+	Title              string
+	UpdatedAt          string
+	WorkspaceGroupName string
+	WorkspaceGroupID   string
 	// AdditionalDirectories are the extra workspace roots the bundle records,
 	// in their stored order. Empty when it records none.
 	AdditionalDirectories []string
@@ -782,6 +822,8 @@ type SessionListEntry struct {
 	ArchivedAt string
 	// Origin is the surface that started the session (see SessionMeta.Origin).
 	Origin string
+	// WebUI records the last HTTP rendering profile for rows with no explicit origin.
+	WebUI bool `json:"-"`
 	// Pinned keeps the row at the top of every listing; PinnedAt says when.
 	Pinned   bool
 	PinnedAt string
@@ -965,6 +1007,7 @@ func (f *FileStore) appendBundleRow(out []SessionListEntry, dir, id, cwdFilter s
 		Archived:              meta.Archived,
 		ArchivedAt:            meta.ArchivedAt,
 		Origin:                meta.Origin,
+		WebUI:                 meta.HTTPWakeProfile.WebUI,
 		Pinned:                meta.Pinned,
 		PinnedAt:              meta.PinnedAt,
 		PinnedRank:            meta.PinnedRank,
@@ -976,6 +1019,13 @@ func (f *FileStore) appendBundleRow(out []SessionListEntry, dir, id, cwdFilter s
 		bundleDir:             dir,
 		messageCountKnown:     known,
 		noMessage:             noMessage,
+	}
+	if meta.WorkspaceGroup != nil && len(meta.WorkspaceGroup.Folders) > 0 {
+		row.WorkspaceGroupName = workspaceGroupName(meta.CWD, meta.WorkspaceGroup.Name)
+		row.WorkspaceGroupID = meta.WorkspaceGroup.ID
+		if row.WorkspaceGroupID == "" && row.WorkspaceGroupName != "" {
+			row.WorkspaceGroupID = workspace.Identity(meta.CWD, row.WorkspaceGroupName)
+		}
 	}
 	if !SessionMatchesAnyTag(row, opts.Tags) {
 		return out, true
@@ -1095,81 +1145,6 @@ func (f *FileStore) messageCountAt(dir string) int {
 	return len(wrap.Messages)
 }
 
-// FirstUserMessageContent returns trimmed content of the first message with role user
-// in messages.json order (skipping system, assistant, tool, etc. before it).
-func (f *FileStore) FirstUserMessageContent(sessionID string) (content string, found bool, err error) {
-	if f == nil || sessionID == "" {
-		return "", false, nil
-	}
-	msgPath := filepath.Join(f.SessionPath(sessionID), messagesFile)
-	b, readErr := os.ReadFile(msgPath)
-	if readErr != nil {
-		if os.IsNotExist(readErr) {
-			return "", false, nil
-		}
-		return "", false, readErr
-	}
-	var wrap messagesFileData
-	if jsonErr := json.Unmarshal(b, &wrap); jsonErr != nil {
-		return "", false, nil
-	}
-	for _, m := range wrap.Messages {
-		if m.Role == llm.RoleUser {
-			c := strings.TrimSpace(m.Content)
-			return c, c != "", nil
-		}
-	}
-	return "", false, nil
-}
-
-// matchesAnyTagSubstring reports whether one of the session's tags contains the
-// (already lower-cased) needle. Tags are stored normalized, so no folding here.
-func matchesAnyTagSubstring(tags []string, needle string) bool {
-	for _, tag := range tags {
-		if strings.Contains(tag, needle) {
-			return true
-		}
-	}
-	return false
-}
-
-// FilterSnapshotListForSearch keeps sessions where the title, the working directory, a tag,
-// or the first role-user message content matches needle (case-insensitive substring), checked
-// in that order because the first three are already in hand and the last needs a file read.
-//
-// The working directory is part of the search because it is often how someone remembers a
-// session: not by what they called it, but by which checkout it was about.
-func (f *FileStore) FilterSnapshotListForSearch(entries []SessionListEntry, q string) ([]SessionListEntry, error) {
-	needle := strings.ToLower(strings.TrimSpace(q))
-	if needle == "" {
-		return entries, nil
-	}
-	out := make([]SessionListEntry, 0)
-	for _, row := range entries {
-		title := strings.ToLower(strings.TrimSpace(row.Title))
-		if strings.Contains(title, needle) {
-			out = append(out, row)
-			continue
-		}
-		if cwd := strings.ToLower(strings.TrimSpace(row.CWD)); cwd != "" && strings.Contains(cwd, needle) {
-			out = append(out, row)
-			continue
-		}
-		if matchesAnyTagSubstring(row.Tags, needle) {
-			out = append(out, row)
-			continue
-		}
-		content, _, err := f.FirstUserMessageContent(row.SessionID)
-		if err != nil {
-			continue
-		}
-		if strings.Contains(strings.ToLower(content), needle) {
-			out = append(out, row)
-		}
-	}
-	return out, nil
-}
-
 // sameSessionMetaContents ignores timestamps, activity counters and message
 // statistics, which can advance in another process without this State changing
 // its own metadata.
@@ -1219,7 +1194,6 @@ func (f *FileStore) Save(state *State) error {
 	}
 
 	msgs, msgRev, msgEditRev, stateID, rewriteID := state.MessagesForPersist()
-	title := state.ConversationTitleFromMessages(msgs)
 
 	var prevMeta SessionMeta
 	metaExisted := false
@@ -1227,6 +1201,8 @@ func (f *FileStore) Save(state *State) error {
 		metaExisted = true
 		_ = json.Unmarshal(prevMetaBytes, &prevMeta)
 	}
+	state.reconcileConsoleFiling(prevMeta, metaExisted, statMeta(dir))
+	title := state.ConversationTitleFromMessages(msgs)
 
 	newActivitySeq := state.GetActivitySeq()
 	newReadSeq := state.GetReadActivitySeq()
@@ -1254,6 +1230,8 @@ func (f *FileStore) Save(state *State) error {
 	usable := cached != nil && cached.owner == stateID && cached.matchesFile(msgPath)
 
 	var pending []byte
+	var searchPrefix string
+	var projected int
 	messagesUnchanged := stale || (usable && cached.rev == msgRev)
 	if !messagesUnchanged {
 		// Only a history that grew purely at the end can be spliced onto what
@@ -1262,9 +1240,16 @@ func (f *FileStore) Save(state *State) error {
 		if usable && cached.editRev == msgEditRev {
 			base = cached
 		}
-		data, _, err := encodeMessagesFile(msgs, base, rewriteID)
+		data, encoded, err := encodeMessagesFile(msgs, base, rewriteID)
 		if err != nil {
 			return err
+		}
+		if encoded < len(msgs) {
+			if info, err := os.Stat(msgPath); err == nil {
+				if text, ok := f.searchCache.lookup(msgPath, info); ok {
+					searchPrefix, projected = text, len(msgs)-encoded
+				}
+			}
 		}
 		// A revision moves on any edit, including one that changed nothing in
 		// the end. Comparing what was encoded against what is already there
@@ -1311,6 +1296,7 @@ func (f *FileStore) Save(state *State) error {
 		CWD:                   state.CWDForPersist(),
 		Mode:                  state.GetMode(),
 		AdditionalDirectories: state.AdditionalDirectoriesForPersist(),
+		WorkspaceGroup:        state.groupSnapshot(),
 		ACPSystemPrompt:       state.GetACPSystemPrompt(),
 		SelectedModelID:       state.GetSelectedModelID(),
 		SelectedReasoning:     state.GetSelectedReasoning(),
@@ -1326,6 +1312,7 @@ func (f *FileStore) Save(state *State) error {
 		Archived:              archived,
 		ArchivedAt:            strings.TrimSpace(archivedAt),
 		Origin:                strings.TrimSpace(state.GetOrigin()),
+		HTTPWakeProfile:       state.HTTPWakeProfile(),
 		Pinned:                pinned,
 		PinnedAt:              strings.TrimSpace(pinnedAt),
 		PinnedRank:            pinnedRank,
@@ -1363,15 +1350,26 @@ func (f *FileStore) Save(state *State) error {
 		meta.SessionPermissionMode = state.GetPermissionMode()
 	}
 
+	// A save for unrelated metadata (for example a mode change from a second
+	// surface) must not replace the profile the last HTTP turn wrote.
+	saved, haveSaved := state.lastPersistedMeta()
+	localProfile := meta.HTTPWakeProfile
+	if haveSaved && localProfile == saved.HTTPWakeProfile && metaExisted {
+		meta.HTTPWakeProfile = prevMeta.HTTPWakeProfile
+	}
+	profileChangedOnDisk := localProfile != meta.HTTPWakeProfile
+
 	// A sidecar-only save must leave newer session.json changes from another
 	// process intact, even if neither process added a message. A local mode or
 	// model switch still writes its change.
 	skipMeta := false
-	if messagesUnchanged && metaExisted {
-		if saved, ok := state.lastPersistedMeta(); ok {
-			skipMeta = sameSessionMetaContents(meta, saved) &&
-				newActivitySeq == prevMeta.ActivitySeq && newReadSeq == prevMeta.ReadActivitySeq && newLastErrorSeq == prevMeta.LastErrorSeq
-		}
+	if messagesUnchanged && metaExisted && haveSaved {
+		// Use the local profile for the comparison: preserving a foreign
+		// profile is not itself a reason to rewrite session.json.
+		localMeta := meta
+		localMeta.HTTPWakeProfile = localProfile
+		skipMeta = sameSessionMetaContents(localMeta, saved) &&
+			newActivitySeq == prevMeta.ActivitySeq && newReadSeq == prevMeta.ReadActivitySeq && newLastErrorSeq == prevMeta.LastErrorSeq
 	}
 
 	// The stamp stands only when this save puts nothing new anywhere - not the
@@ -1397,6 +1395,7 @@ func (f *FileStore) Save(state *State) error {
 	// The extra workspace roots are the same kind of bookkeeping: an editor
 	// restating which roots a session works in has not changed what was said.
 	sameMeta.AdditionalDirectories = prevMeta.AdditionalDirectories
+	sameMeta.WorkspaceGroup = prevMeta.WorkspaceGroup
 	sameMeta.MessageCount = prevMeta.MessageCount
 	sameMeta.MessagesSize = prevMeta.MessagesSize
 	sameMeta.MessagesModTime = prevMeta.MessagesModTime
@@ -1423,6 +1422,9 @@ func (f *FileStore) Save(state *State) error {
 		entry := &persistedMessages{owner: stateID, rev: msgRev, editRev: msgEditRev, count: len(msgs), bytes: pending}
 		if st, err := os.Stat(msgPath); err == nil {
 			entry.size, entry.modTime = st.Size(), st.ModTime()
+			if !meta.IsSubagentRun() && !meta.ExcludedFromComposerSessionList(meta.ID) && !IsPrintOrigin(meta.Origin) {
+				f.searchCache.saved(msgPath, st, projectSearchMessages(msgs[projected:], searchPrefix))
+			}
 		}
 		f.rememberMessages(msgPath, entry)
 	case usable && (cached.rev != msgRev || cached.editRev != msgEditRev):
@@ -1445,6 +1447,9 @@ func (f *FileStore) Save(state *State) error {
 		if err := writeJSONAtomic(metaPath, meta); err != nil {
 			return err
 		}
+		// A later save must still recognize that it has not changed the
+		// local profile. The next turn reloads the foreign profile under lock.
+		meta.HTTPWakeProfile = localProfile
 		state.recordPersistedMeta(meta)
 	}
 	// A stale State may still have changed a sidecar in this process. Write only
@@ -1479,12 +1484,12 @@ func (f *FileStore) Save(state *State) error {
 	if stale {
 		// The transcript still belongs to the other process. Only the metadata
 		// written above is marked as seen; the next turn still refreshes history.
-		if !skipMeta {
+		if !skipMeta && !profileChangedOnDisk {
 			state.stampCurrentMeta(statMeta(dir))
 		}
 		return nil
 	}
-	if skipMeta {
+	if skipMeta || profileChangedOnDisk {
 		// Keep the old meta stamp so a later turn notices another process's mode
 		// or model change.
 		state.stampCurrentMessages(statMessages(dir), msgRev, msgEditRev)

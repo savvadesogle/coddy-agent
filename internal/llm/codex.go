@@ -18,7 +18,6 @@ import (
 	"github.com/EvilFreelancer/coddy-agent/internal/config"
 	"github.com/openai/openai-go"
 	"github.com/openai/openai-go/option"
-	"github.com/openai/openai-go/packages/param"
 	"github.com/openai/openai-go/packages/ssestream"
 	"github.com/openai/openai-go/responses"
 )
@@ -46,6 +45,7 @@ type codexProvider struct {
 	httpClient      *http.Client
 	model           string
 	reasoningEffort string
+	capabilities    responsesCapabilities
 	serviceTier     *string
 	sessionID       string
 	sessionScope    [32]byte
@@ -139,12 +139,19 @@ func (p *codexProvider) wireSessionID(cred codexCredential) (string, bool) {
 
 // apiClient builds an OpenAI client authenticated with a fresh Codex
 // credential and the headers the Codex backend expects.
-func (p *codexProvider) apiClient(ctx context.Context) (openai.Client, error) {
-	cred, err := p.auth.Credential(ctx)
+func (p *codexProvider) apiClient(ctx context.Context) (openai.Client, string, error) {
+	cred, err := p.auth.Credential(withoutModelRequestDispatch(ctx))
 	if err != nil {
-		return openai.Client{}, err
+		return openai.Client{}, "", err
 	}
 	wireID, stableLogin := p.wireSessionID(cred)
+	// wireID binds the subject, workspace and login source. With ambiguous
+	// claims (or no session scope), also bind the current bearer.
+	credential := ""
+	if !stableLogin {
+		credential = cred.AccessToken
+	}
+	scope := responsesScope("codex", p.baseURL, p.model, wireID, credential)
 	// The OpenAI SDK defaults to two HTTP retries; Coddy owns retry pacing
 	// through resilientProvider, so disable hidden retries here as well.
 	opts := []option.RequestOption{
@@ -159,17 +166,22 @@ func (p *codexProvider) apiClient(ctx context.Context) (openai.Client, error) {
 		option.WithHeader("originator", "codex_cli_rs"),
 		option.WithHeader("session_id", wireID),
 	}
+	if p.capabilities.losslessReplay {
+		opts = append(opts, option.WithHeaderDel("OpenAI-Organization"), option.WithHeaderDel("OpenAI-Project"))
+	}
 	if strings.TrimSpace(cred.AccountID) != "" {
 		opts = append(opts, option.WithHeader("chatgpt-account-id", cred.AccountID))
 	}
-	if p.httpClient != nil {
-		opts = append(opts, option.WithHTTPClient(p.httpClient))
+	if p.httpClient == nil {
+		return openai.Client{}, "", errors.New("codex: missing provider HTTP client")
 	}
+	hc := responsesGuardRedirect(p.httpClient, p.capabilities.losslessReplay || p.capabilities.dynamicInstructions)
+	opts = append(opts, option.WithHTTPClient(hc))
 	if call, _ := ctx.Value(codexDiagnosticKey{}).(*CodexCacheCall); call != nil {
 		source := sha256.Sum256([]byte(filepath.Clean(cred.authPath)))
-		opts = append(opts, option.WithMiddleware(call.middleware(source, stableLogin)))
+		opts = append(opts, option.WithMiddleware(call.middleware(source, stableLogin, p.capabilities.dynamicInstructions)))
 	}
-	return openai.NewClient(opts...), nil
+	return openai.NewClient(opts...), scope, nil
 }
 
 // codexEventDecoder is the ssestream.Decoder the Codex stream is read
@@ -226,22 +238,49 @@ func (p *codexProvider) Complete(ctx context.Context, messages []Message, tools 
 }
 
 func (p *codexProvider) Stream(ctx context.Context, messages []Message, tools []ToolDefinition, onChunk func(StreamChunk)) (*Response, error) {
-	client, err := p.apiClient(ctx)
+	if a := responsesAuxiliaryFrom(ctx); a != nil && !matchesResponsesProjectionRoute(p, a.proof) {
+		return nil, ErrResponsesAuxiliaryIncompatible
+	}
+	client, scope, err := p.apiClient(ctx)
 	if err != nil {
 		return nil, err
 	}
-	params := p.buildParams(messages, tools)
-	if ImageGenerationEnabled(ctx) {
-		params.Tools = append(params.Tools, param.Override[responses.ToolUnionParam](json.RawMessage(`{"type":"image_generation"}`)))
+	call, _ := ctx.Value(codexDiagnosticKey{}).(*CodexCacheCall)
+	ctx, diagnostic := call.withReplayAttempt(ctx)
+	params, replay := p.buildRequest(ctx, messages, tools, scope)
+	if err := replay.beforeDispatch(ctx); err != nil {
+		call.logReplayPreparation(ctx, diagnostic, err)
+		return nil, err
+	}
+	if replay.opaqueInput {
+		ctx = context.WithValue(ctx, responsesOpaqueRequest{}, true)
+	}
+	if call != nil {
+		replay.terminal = func(raw string) { logCodexInputTransformations(ctx, raw) }
+	}
+	var sendsBefore int
+	if diagnostic != nil {
+		sendsBefore = call.sends
+		if replay.enabled {
+			replay.captureOmitted = func(reason string) { call.logReplayCaptureOmission(ctx, reason) }
+		}
 	}
 	// The request is the one ResponseService.NewStreaming sends; only the
 	// frames are read by codexEventDecoder instead of the SDK decoder.
 	var raw *http.Response
 	reqErr := client.Post(withSDKPreparation(ctx), "responses", params, &raw, option.WithJSONSet("stream", true))
+	if diagnostic != nil && call.sends == sendsBefore {
+		call.logReplayPreparation(ctx, diagnostic, reqErr)
+	}
 	stream := ssestream.NewStream[responses.ResponseStreamEventUnion](newCodexEventDecoder(raw), reqErr)
 	defer func() { _ = stream.Close() }()
 
-	response, streamErr := consumeResponsesStream(stream, onChunk, "codex", p.encodeReasoningItems)
+	response, streamErr := consumeResponsesStream(ctx, stream, onChunk, "codex", func(items []json.RawMessage) string {
+		return p.encodeReasoningItems(items, scope)
+	}, replay)
+	if replay.opaqueInput || p.capabilities.losslessReplay || p.capabilities.dynamicInstructions {
+		streamErr = redactResponsesError(streamErr)
+	}
 	return response, withToolSchemaRequest(streamErr, params, false)
 }
 
@@ -251,16 +290,17 @@ func (p *codexProvider) Stream(ctx context.Context, messages []Message, tools []
 type codexReasoningCarrier struct {
 	Codex bool              `json:"codex"`
 	Model string            `json:"model"`
+	Scope string            `json:"scope,omitempty"`
 	Items []json.RawMessage `json:"items"`
 }
 
 // encodeReasoningItems packs this turn's reasoning items for storage on the
 // assistant message. Returns "" when the turn produced none.
-func (p *codexProvider) encodeReasoningItems(items []json.RawMessage) string {
+func (p *codexProvider) encodeReasoningItems(items []json.RawMessage, scope string) string {
 	if len(items) == 0 {
 		return ""
 	}
-	raw, err := json.Marshal(codexReasoningCarrier{Codex: true, Model: p.model, Items: items})
+	raw, err := json.Marshal(codexReasoningCarrier{Codex: true, Model: p.model, Scope: scope, Items: items})
 	if err != nil {
 		return ""
 	}
@@ -269,18 +309,29 @@ func (p *codexProvider) encodeReasoningItems(items []json.RawMessage) string {
 
 // decodeReasoningItems unpacks reasoning items stored on an assistant message.
 // Signatures from other providers, or from another model, yield nothing.
-func (p *codexProvider) decodeReasoningItems(signature string) []json.RawMessage {
+func (p *codexProvider) decodeReasoningItems(signature, scope string) []json.RawMessage {
+	items, _ := p.decodeReasoningCarrier(signature, scope)
+	return items
+}
+
+func (p *codexProvider) decodeReasoningCarrier(signature, scope string) ([]json.RawMessage, replayRejection) {
 	if strings.TrimSpace(signature) == "" {
-		return nil
+		return nil, ""
 	}
 	var carrier codexReasoningCarrier
 	if err := json.Unmarshal([]byte(signature), &carrier); err != nil || !carrier.Codex {
-		return nil
+		return nil, replayLegacyInvalid
 	}
 	if carrier.Model != p.model {
-		return nil
+		return nil, replayLegacyModel
 	}
-	return carrier.Items
+	if scope == "" || carrier.Scope != scope {
+		return nil, replayLegacyScope
+	}
+	if len(carrier.Items) == 0 {
+		return carrier.Items, replayLegacyInvalid
+	}
+	return carrier.Items, ""
 }
 
 // codexReasoningEffort maps a coddy reasoning level onto a level the Codex
@@ -360,27 +411,28 @@ func codexStopReason(toolCalls []ToolCall) string {
 	return "end_turn"
 }
 
-func (p *codexProvider) buildParams(messages []Message, tools []ToolDefinition) responses.ResponseNewParams {
+func (p *codexProvider) buildRequest(ctx context.Context, messages []Message, tools []ToolDefinition, scope string) (responses.ResponseNewParams, responsesReplayRequest) {
 	// The Codex backend serves gpt-5* ids yet accepts only none/low/medium/
 	// high/xhigh, so "minimal" (which coddy offers for every gpt-5 model) and
 	// the "off" pseudo level both become its lowest tier, "none".
-	params := buildResponsesParams(p.model, codexReasoningEffort(p.reasoningEffort), p.decodeReasoningItems, messages, tools)
-	// Keep the established Responses contract on custom Codex gateways. On
-	// the official backend, send the same assembled instructions as the
-	// leading developer message, as the Codex CLI does.
-	if strings.TrimRight(p.baseURL, "/") == codexDefaultBaseURL && params.Instructions.Value != "" {
-		developer := responses.ResponseInputItemParamOfInputMessage(responses.ResponseInputMessageContentListParam{
-			responses.ResponseInputContentParamOfInputText(params.Instructions.Value),
-		}, "developer")
-		developer.OfInputMessage.Type = "message"
-		params.Input.OfInputItemList = append([]responses.ResponseInputItemUnionParam{developer}, params.Input.OfInputItemList...)
-		params.Instructions = param.Opt[string]{}
+	opts := p.capabilities.options(scope)
+	if ctx.Value(responsesProjectionEstimateKey{}) == nil {
+		opts.replayDiagnostic = codexReplayAttemptFrom(ctx)
 	}
-
-	if p.serviceTier != nil {
-		params.SetExtraFields(map[string]any{"service_tier": *p.serviceTier})
+	opts.leadingDeveloper = strings.TrimRight(p.baseURL, "/") == codexDefaultBaseURL
+	opts.configure = func(params *responses.ResponseNewParams) {
+		if p.serviceTier != nil {
+			params.SetExtraFields(map[string]any{"service_tier": *p.serviceTier})
+		}
+		if ImageGenerationEnabled(ctx) {
+			addResponsesImageTool(params)
+		}
 	}
-	return params
+	return buildResponsesRequest(p.model, codexReasoningEffort(p.reasoningEffort), func(signature string) []json.RawMessage {
+		items, rejection := p.decodeReasoningCarrier(signature, scope)
+		opts.replayDiagnostic.reject(rejection)
+		return items
+	}, messages, tools, opts.withProjection(ctx, responsesProjectionRoute(p)))
 }
 
 // newCodexSessionID returns a random UUIDv4 string for the session_id header.

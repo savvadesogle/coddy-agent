@@ -38,6 +38,9 @@ A provider's key is resolved in this order: the literal `api_key`, the stdout of
 | `CODDY_DEVIN_WEBAPP_URL`, `CODDY_DEVIN_API_URL` | `internal/llm/devin_auth.go` | The sign-in page host (`https://app.devin.ai`) and the Devin API that exchanges the sign-in code for a session token (`https://api.devin.ai`) during `coddy providers login devin`. Meant for stands and tests. | [Devin](../features/devin.md#stands-and-tests) |
 | `CODDY_ACP_DEPTH` | `internal/llm/acp_pool.go` | Set by Coddy in the environment of an agent a `type: acp` provider starts: one more than its own value (absent means 0). A Coddy started that way (`coddy acp` behind an `acp` row) refuses to start an agent of its own at 3, so agents that start each other stop. Not meant to be set by hand. | [ACP agent as a model](../features/acp-provider.md#the-agent-process) |
 | `CODDY_DEVIN_CLI_CREDENTIALS` | `internal/llm/devin_auth.go` | The Devin CLI `credentials.toml` a `type: devin` provider falls back to when no Coddy-managed login exists. Default: `$XDG_DATA_HOME/devin/credentials.toml` or `~/.local/share/devin/credentials.toml`, whichever exists. | [Devin](../features/devin.md#where-the-session-token-comes-from) |
+| `CODDY_GROK_AUTH_FILE` | `internal/llm/grok.go` | The Grok CLI `auth.json`. Coddy reads it only for a `type: grok` row eligible to use the CLI login, on the default endpoint and without an API key. Default `~/.grok/auth.json`. | [Grok](../features/grok.md#configuration) |
+| `CODDY_GROK_BIN` | `internal/llm/grok.go` | Program whose `--version` supplies `x-grok-client-version` when `CODDY_GROK_CLIENT_VERSION` is empty. Default: `~/.grok/bin/grok` when that file exists, otherwise `grok` on `PATH`. | [Grok](../features/grok.md#configuration) |
+| `CODDY_GROK_CLIENT_VERSION` | `internal/llm/grok.go` | Value of the `x-grok-client-version` header. When empty, Coddy runs `grok --version`. | [Grok](../features/grok.md#configuration) |
 | `SSH_AUTH_SOCK` | `internal/tools/ssh/agent.go` | The SSH agent socket `ssh_run_command` tries before key files; unset or unreachable means key files only. | [Configuration](../getting-started/configuration.md#ssh-remote-execution) |
 | `BROWSER`, `NO_BROWSER` | `internal/platform/browser.go` | Whether `coddy providers login` may open a browser, and with what. `BROWSER` names the opener (`none` opts out; a `%` template or a `:` list is ignored and the openers on `PATH` are tried instead); a set `NO_BROWSER` opts out. On Linux `DISPLAY` or `WAYLAND_DISPLAY` must be set, and an SSH session (`SSH_CONNECTION`, `SSH_TTY` or `SSH_CLIENT` set) counts as having no browser on every platform. | [Security and trust](../operate/security.md#secrets) |
 | `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` | `internal/netx/dial.go` (Go's `http.ProxyFromEnvironment`) | The proxy for the HTTP transports `internal/netx` builds when the section they serve sets no `proxy` of its own; an explicit `proxy` replaces them. `http_request` and `webfetch` honour them too, unless a call passes its own `proxy` (or `direct`), and so do every request of an LLM provider row and the Telegram bot, unless `providers[].proxy` or `gateways.telegram.proxy` is `none` or a proxy URL. The lowercase spellings (`http_proxy`, `https_proxy`, `no_proxy`) are read too; when both spellings of one are set, the uppercase one wins, for a swarm tunnel `internal/netx` dials as for the requests beside it. `ALL_PROXY` is not read. | [Swarm](../operate/swarm.md#encryption-and-proxies), [Provider proxy](../getting-started/configuration.md#provider-proxy), [Telegram gateway](../surfaces/gateway.md#proxy) |
@@ -58,13 +61,81 @@ Keep the other logger settings. If Coddy runs as a service, [restart it](../oper
 to pick up the environment. Unset the variable or remove the `.env` entry and restart when you finish.
 
 Join `codex cache projection`, `codex cache wire`, and `codex cache usage` by `call_id` within
-one process. The first counts result substitutions. When there is a baseline from the same turn
-and route, the second reports how many serialized `input` items match from the start and the index
-of the first difference. The third reports the provider's input, cached input, and output token
-counts. A zero cached count can also mean the provider omitted it. These records omit request and response text,
-credentials, and provider identifiers. Share only these diagnostic records: other log messages
-can include raw provider errors. The capture inspects at most 8 MiB and 8,192 input items per
-send and adds work to large requests, so leave it off during normal operation.
+one process. The first counts result substitutions. The second compares the serialized request
+with an earlier send. The third reports the provider's input, cached input, and output token counts.
+A zero cached count can also mean the provider omitted it.
+
+For a user prompt or an automatic continuation after a background task finishes, Coddy reserves
+`comparison_scope: turn` for the first main call it monitors. On those `codex cache wire` records,
+`turn_kind` is `user` or `background_wake`. If a cross-turn comparison is available,
+`previous_turn_kind` identifies the kind of turn that supplied the baseline.
+
+Coddy retains a hash snapshot from the last eligible step of the preceding eligible turn in the
+same session. The step must be a successful non-recovery call with one inspectable send on a
+confirmed route. A later ineligible step on that route can leave this baseline intact. Coddy compares only on a matching route and
+never falls back to an older turn.
+For later requests in the same turn, `comparison_scope` is `step` and refers to the previous step,
+including runs that answer queued `steer` messages. Operator `after_turn` prompts taken from the queue
+at the turn boundary start a new comparison, including an operator's `/goal` that runs the model.
+A kickoff or resume queued by the model's `session_goal` tool is auxiliary even when dispatched
+after an interrupt. It can log its own steps, but does not read or replace the cross-turn baseline.
+Other auxiliary requests, extension prompts, subagent turns, and loops resumed after a permission
+decision also leave this baseline alone.
+
+![How Codex wire diagnostics choose a baseline across turns](../assets/diagrams/codex-cache-baseline.png)
+
+When a comparison is available, `previous_call_id` identifies the baseline call and `elapsed_ms`
+measures the time between sends. `common_items` counts matching whole serialized `input` items
+from the start. `first_diff` is the zero-based index of the first difference, or `-1` if the arrays
+match. These fields describe the request sent; only the usage record reports cached tokens.
+
+- `instructions_changed` covers only the top-level `instructions` field;
+- `dynamic_instructions_changed` identifies changes to that field when both calls use
+  [dynamic Responses instructions](config.md#responses-instructions-and-reasoning-replay);
+- `stable_prefix_changed` flags a rewrite or truncation of the earlier `input` or a change to
+  request options, tools, instruction routing or legacy top-level instructions. Appending input
+  or changing only dynamic instructions does not set it;
+- `instruction_routing_changed` flags a switch to or from dynamic instructions;
+- `leading_instructions_changed` reports whether a `developer` or `system` message at `input[0]`
+  was added, removed, or changed;
+- `tools_changed` covers the top-level `tools` field, `options_changed` covers all top-level
+  fields except `input`, `instructions`, and `tools`, and `field_layout_changed` covers the
+  names and order of top-level fields.
+
+In `codex cache wire`, `runtime_mode` names the request's runtime path and
+`runtime_fallback_reason` explains a fallback. `replay_envelopes_sent`, `replay_items_sent` and
+`replay_reasoning_items_sent` count verified envelopes, original output items and original
+reasoning items in the outgoing request, respectively.
+`reasoning_items_sent` includes reasoning sent without an envelope. `local_rejections` counts
+envelopes or legacy reasoning records that Coddy did not use, by reason.
+`codex cache replay capture` explains why a completed response did not come with an envelope.
+The separate
+`codex cache replay storage` record distinguishes confirmed persistence from an envelope in live
+history with no confirmed write, or a discarded envelope. Persistence does not imply that Coddy
+sent the envelope in a later request.
+
+If the backend reports `input_transformations`, `codex cache input transformations` counts them.
+`reasoning_prefix_mismatch_removed` counts reasoning items the backend removed for a prefix mismatch.
+If the list of transformations is nonempty, Coddy does not create a replay envelope, even when dynamic instructions are enabled.
+The log contains no item identifiers, prompt text or encrypted reasoning.
+
+If Coddy cannot compare, the record includes `baseline_reason`. Examples include:
+
+- `no_retained_baseline` for a new or reopened session, or when diagnostics were disabled or the
+  baseline was evicted;
+- `external_history_change` when another Coddy process changed the session history;
+- `scope_changed`, `route_switched`, or `route_not_observed` when the request scope or route no
+  longer matches or that route is outside the diagnostics;
+- `recovery`, `call_failed`, `retry_send`, `retried_send`, or `turn_cancelled` when no eligible
+  send is available for the comparison;
+- `body_limit`, `item_limit`, `redirected`, or `route_unconfirmed` when Coddy cannot inspect the
+  body within the limits or confirm direct delivery.
+
+Baselines live only in process memory. The store holds at most 32 sessions and evicts idle
+entries to make room. These records omit raw request and response content, digests, credentials,
+and session and provider identifiers. Share only these diagnostic records: other log messages
+can include raw provider errors. The capture adds work to large requests and inspects at most
+8 MiB and 8,192 `input` items per send. Leave it off during normal operation.
 
 ## Remote, HTTP and swarm
 

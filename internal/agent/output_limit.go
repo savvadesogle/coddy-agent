@@ -114,7 +114,7 @@ func (a *Agent) dropCutOffToolCall(tc llm.ToolCall) {
 	if st := sessionStatePtr(a.state); st != nil {
 		sessionDir = strings.TrimSpace(st.GetPersistedSessionDir())
 	}
-	a.finishToolCall(sessionDir, a.state.GetID(), tc, cutOffToolCallResult, nil, "failed")
+	a.finishDiscardedToolCall(sessionDir, a.state.GetID(), tc, cutOffToolCallResult)
 }
 
 // stopsPartway says whether a step's text stops partway because the output limit
@@ -163,6 +163,7 @@ func foldsInto(prev, next llm.Message) bool {
 
 func joinAnswers(prev, next llm.Message) llm.Message {
 	joined := next
+	joined.ResponsesReplay = nil
 	switch {
 	case prev.Truncated:
 		joined.Content = prev.Content + next.Content

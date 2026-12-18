@@ -6,7 +6,7 @@
 
 **Assistant** messages may contain Markdown. **User** bubbles do not (plain **`pre-wrap`** text).
 
-- **Nothing in an answer is wider than the transcript.** **`.md`** breaks a long link, path or word where it has to (**`overflow-wrap: anywhere`**). Inline code (**`.md-inline-code`**) is an **18px** chip - a **14px** line box and **3px** + **1px** of padding, the text's middle **10px** under the top edge - at most a line wide, and a long identifier wraps inside the chip, **14px** a line; the chip used to carry a **10px** line box, which overlaps the next line as soon as the text wraps. Tables (**`.md-table-scroll`**) and fenced code keep their width and scroll in their own box (**`transcriptWrapCss.test.ts`**).
+- **Nothing in an answer is wider than the transcript.** **`.md`** breaks a long link, path or word where it has to (**`overflow-wrap: anywhere`**). Inline code (**`.md-inline-code`**) is an **18px** chip - a **14px** line box and **3px** + **1px** of padding, the text's middle **10px** under the top edge - at most a line wide, and a long identifier wraps inside the chip, **14px** a line; the chip used to carry a **10px** line box, which overlaps the next line as soon as the text wraps. Tables (**`.md-table-scroll`**) and fenced code keep their width and scroll in their own box (**`transcriptWrapCss.test.ts`**). A table wider than the reading column carries, where the chat scrollport leaves free room beside that column, a control above its frame (**`.md-table-head`**, **`.md-table-expand`**, **`MarkdownTable.tsx`**, **`aria-pressed`**) that widens the frame symmetrically into that room (**`--md-table-room`**: the free width on one side, measured from the chat scrollport and the column, 16px clear of its edges) and back; the control is absent when the table fits the column or no room exists (a phone, the stacked shell up to about 1048px, a dock or the Tasks panel that leaves the column the whole chat area). A table still wider than the expanded frame keeps its inner horizontal scroll, and no width query is added for any of it.
 
 - Inline code is ordinary, selectable text inside the sentence. It is not a focusable copy control, so screen readers read the command in context without an extra button announcement; copying uses the browser's normal text selection.
 - A single newline inside a paragraph is CommonMark's soft break, a space, in an answer, the documentation and every other body. Only the canvas cards ask **`Markdown`** for **`breaks`**, Obsidian's reading, where it is a line break (*Canvas*).
@@ -269,7 +269,7 @@ token of the environment selector and is never gated here.
   one line. A refused sign-in clears the password field and leaves the user name alone.
 - **Submit** (**`.auth-submit`**) is accent-filled, disabled while either field is empty and while a
   request is in flight, and swaps its label for the working one meanwhile.
-- **Colour comes from tokens only**, so all eight themes carry the screen. Interface strings are
+- **Colour comes from tokens only**, so all nine themes carry the screen. Interface strings are
   dictionary keys (**`auth.signIn.*`**), while the **`Coddy agent`** brand stays literal in both
   languages.
 - **Signing out** is the last entry of the nav rail (**`data-testid="nav-sign-out"`**), below
@@ -298,8 +298,8 @@ over one **`<iframe>`** per chat, each frame the web UI of this same server.
   appears below the buttons for two seconds. After the tabs come **`#new-tab`**, the drag area
   (**`#drag`**), scroll arrows (**`#scroll-btns`**, visible on overflow) and **`#window-btns`**
   (only for a driven window without system chrome). Native macOS moves the three standard buttons
-  slightly inward in the unified strip without changing the menu anchor. Its popup aligns with
-  the button. AppKit
+  4pt inward plus up to 2pt of alignment correction in the unified strip and centres them
+  on the 33px tab row. The menu icon starts 12pt beyond the original system inset. Its popup aligns with the button. AppKit
   owns the window buttons, resize edges and corner radius. In the unified strip, green zooms
   without entering full screen; a separate system frame restores the window's original collection
   behavior. The empty bar and its padding drag the window.
@@ -377,8 +377,8 @@ The web UI installs as an app and shows system notifications while it is in the 
 **`features/web_ui_installable_app.feature`**.
 
 - **What the server serves.** **`public/manifest.webmanifest`** (id, start URL and scope **`/`**,
-  **`display: standalone`**, the dark canvas **`#0f0f10`** as theme and background colour), the
-  icons **`icon-192.png`** and **`icon-512.png`** (the flat mark on its rounded plate, transparent
+  **`display: standalone`**, the Coddy System canvas **`#09091c`** as theme and background colour), the
+  icons **`icon-192.png`** and **`icon-512.png`** (the circular mark from coddy.dev, transparent
   corners, purpose **`any`**) and **`icon-maskable-512.png`** (the full-bleed plate of
   **`coddy-logo-mark-icon.svg`**, the mark inside the safe zone, purpose **`maskable`**), and
   **`public/sw.js`**. Vite copies them into **`dist`**, **`scripts-sync-to-go.mjs`** next to
@@ -401,6 +401,15 @@ The web UI installs as an app and shows system notifications while it is in the 
   without notifications - in which case the switch is disabled. Turning it on asks the browser for
   the permission inside that click; the choice is the cookie **`coddy_ui_notify`**, client-side like
   the theme. Not rendered inside the Telegram Mini App.
+- **Chat status on the tab icon** (issue #834). The second **`SwitchField`**
+  (**`appearance-tab-blink-switch`**) is off by default. It uses **`coddy_ui_tab_blink`**
+  independently of system notifications, requires no browser permission and works over HTTP.
+  **`tabBlink.ts`** temporarily replaces the browser's icon choices with one SVG. A question or
+  permission request takes priority: a question mark alternates between two local frames about
+  once a second (one static frame with reduced motion). Next comes a failed turn, a static red
+  exclamation mark (**`/coddy-favicon-alert.svg`**), then a finished turn, a static lilac dot.
+  Settling a child request clears only that request. Viewing a chat in the focused tab clears
+  that chat. With no pending chats or the switch off, restore all original icons and stop watching.
 - **When a notice is shown.** Only while the page does not have the person's attention (hidden, or
   its window not focused) and, through the service worker, only while no window of the app has the
   focus. A tab announces only the chats it follows - the one on screen and the ones it sent a prompt

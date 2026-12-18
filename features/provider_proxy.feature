@@ -10,6 +10,7 @@ Feature: Each provider reaches its server the way its own proxy setting says
   that needs a proxy and one that must go direct live side by side in one
   config.
 
+  # Login reads both the hub tier and the gateway's decision model catalog.
   Scenario Outline: Every request of a neuraldeep provider follows the provider's setting
     Given the environment names a proxy for every request
     And a "neuraldeep" provider "hub" <setting>
@@ -21,10 +22,10 @@ Feature: Each provider reaches its server the way its own proxy setting says
 
     Examples:
       | setting                 | through the environment | through its own proxy | directly |
-      | without a proxy setting | 11                      | 0                     | 0        |
-      | with proxy "inherit"    | 11                      | 0                     | 0        |
-      | with proxy "none"       | 0                       | 0                     | 11       |
-      | with a proxy of its own | 0                       | 11                    | 0        |
+      | without a proxy setting | 12                      | 0                     | 0        |
+      | with proxy "inherit"    | 12                      | 0                     | 0        |
+      | with proxy "none"       | 0                       | 0                     | 12       |
+      | with a proxy of its own | 0                       | 12                    | 0        |
 
   Scenario Outline: Every request of a codex provider follows the provider's setting
     Given the environment names a proxy for every request
@@ -74,6 +75,22 @@ Feature: Each provider reaches its server the way its own proxy setting says
       | with proxy "none"       | 0                       | 0                     | 3        |
       | with a proxy of its own | 0                       | 3                     | 0        |
 
+  Scenario Outline: The opt-in OpenAI Responses transport follows the provider's setting
+    Given the environment names a proxy for every request
+    And an "openai" provider "oai" <setting>
+    When "oai" is asked for a Responses completion and stream
+    Then every answer comes back
+    And the environment's proxy carried <through the environment> requests
+    And the own proxy of "oai" carried <through its own proxy> requests
+    And the provider's servers were reached directly <directly> times
+
+    Examples:
+      | setting                 | through the environment | through its own proxy | directly |
+      | without a proxy setting | 2                       | 0                     | 0        |
+      | with proxy "inherit"    | 2                       | 0                     | 0        |
+      | with proxy "none"       | 0                       | 0                     | 2        |
+      | with a proxy of its own | 0                       | 2                     | 0        |
+
   Scenario Outline: Every request of an anthropic provider follows the provider's setting
     Given the environment names a proxy for every request
     And a "anthropic" provider "ant" <setting>
@@ -113,7 +130,7 @@ Feature: Each provider reaches its server the way its own proxy setting says
   Scenario Outline: OpenCode account login and refresh follow the provider's setting
     Given the environment names a proxy for every request
     And an "opencode" provider "account" <setting>
-    When "account" signs in an OpenCode account, refreshes it, lists models and chats
+    When "account" signs in an OpenCode account, refreshes it, reads Go usage, lists models and chats
     Then every answer comes back
     And the environment's proxy carried <through the environment> requests
     And the own proxy of "account" carried <through its own proxy> requests
@@ -121,10 +138,10 @@ Feature: Each provider reaches its server the way its own proxy setting says
 
     Examples:
       | setting                 | through the environment | through its own proxy | directly |
-      | without a proxy setting | 8                       | 0                     | 0        |
-      | with proxy "inherit"    | 8                       | 0                     | 0        |
-      | with proxy "none"       | 0                       | 0                     | 8        |
-      | with a proxy of its own | 0                       | 8                     | 0        |
+      | without a proxy setting | 9                       | 0                     | 0        |
+      | with proxy "inherit"    | 9                       | 0                     | 0        |
+      | with proxy "none"       | 0                       | 0                     | 9        |
+      | with a proxy of its own | 0                       | 9                     | 0        |
 
   Scenario: A proxy URL on one provider leaves the direct provider next to it alone
     Given the environment names a proxy for every request
@@ -185,3 +202,35 @@ Feature: Each provider reaches its server the way its own proxy setting says
       | with proxy "inherit"    | 1           | 0   | 0      |
       | with proxy "none"       | 0           | 0   | 1      |
       | with a proxy of its own | 0           | 1   | 0      |
+
+  Scenario Outline: Grok refresh, model discovery, chat and streaming follow the provider proxy
+    Given the environment names a proxy for every request
+    And a "grok" provider "grok" <setting>
+    When "grok" refreshes its CLI login, lists models, chats and streams
+    Then every answer comes back
+    And the environment's proxy carried <environment> requests
+    And the own proxy of "grok" carried <own> requests
+    And the provider's servers were reached directly <direct> times
+
+    Examples:
+      | setting                 | environment | own | direct |
+      | without a proxy setting | 4           | 0   | 0      |
+      | with proxy "inherit"    | 4           | 0   | 0      |
+      | with proxy "none"       | 0           | 0   | 4      |
+      | with a proxy of its own | 0           | 4   | 0      |
+
+  Scenario Outline: Both decision protocols follow the provider proxy
+    Given the environment names a proxy for every request
+    And an "openai" provider "judge" <setting>
+    When "judge" is asked for both decision protocols
+    Then every answer comes back
+    And the environment's proxy carried <environment> requests
+    And the own proxy of "judge" carried <own> requests
+    And the provider's servers were reached directly <direct> times
+
+    Examples:
+      | setting                 | environment | own | direct |
+      | without a proxy setting | 2           | 0   | 0      |
+      | with proxy "inherit"    | 2           | 0   | 0      |
+      | with proxy "none"       | 0           | 0   | 2      |
+      | with a proxy of its own | 0           | 2   | 0      |

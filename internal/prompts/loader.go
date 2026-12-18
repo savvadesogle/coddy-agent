@@ -44,6 +44,8 @@ const (
 
 // TemplateData holds values injected into prompt templates.
 type TemplateData struct {
+	// RuntimeCWD omits the working-directory line in a bundled template.
+	RuntimeCWD bool
 	// CWD is the session working directory.
 	CWD string
 
@@ -89,6 +91,9 @@ type TemplateData struct {
 	// The built-in templates describe the tool only then, so a model is not
 	// told about a tool it cannot call.
 	ModelSwitch bool
+
+	// TodoTools indicates that every tool named in the checklist instructions is offered.
+	TodoTools bool
 
 	// BackgroundWake reports that a background task this turn starts can wake
 	// the session when it finishes: a process with a waker, and a session
